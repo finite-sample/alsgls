@@ -166,3 +166,49 @@ def test_nll_trace_is_self_consistent_and_monotone(data) -> None:
     assert info["nll_trace"][-1] == pytest.approx(
         nll_per_row(Y - XB_from_Blist(Xs, B), F, D)
     )
+
+
+@pytest.mark.parametrize(
+    "bad", [1.9, 1.0, "1", True, np.bool_(True), np.inf, np.array([1])]
+)
+def test_fixed_rank_has_one_domain(data, bad) -> None:
+    Xs, Y = data
+    system = {str(j): (Y[:, j], x) for j, x in enumerate(Xs)}
+    with pytest.raises(ValueError, match="k must be an integer"):
+        als_gls(Xs, Y, k=bad)
+    for estimator in (ALSGLS(rank=bad), ALSGLS().set_params(rank=bad)):
+        with pytest.raises(ValueError, match="rank must be an integer"):
+            estimator.fit(Xs, Y)
+    with pytest.raises(ValueError, match="rank must be an integer"):
+        ALSGLSSystem(system, rank=bad).fit()
+
+
+@pytest.mark.parametrize(
+    "name", ["rank_", "F_", "fit", "get_params", "is_fitted_", "typo"]
+)
+def test_invalid_parameter_update_leaves_fit_intact(data, name) -> None:
+    model = ALSGLS(rank=1).fit(*data)
+    with pytest.raises(ValueError, match=name):
+        model.set_params(rank=2, **{name: 4})
+    assert model.rank == model.rank_ == model.F_.shape[1] == 1
+    assert callable(model.fit)
+    assert model.get_params()["rank"] == 1
+
+
+def test_parameter_round_trip_and_refit(data) -> None:
+    from inspect import signature
+
+    from sklearn.base import clone
+
+    model = ALSGLS(rank=1).fit(*data)
+    assert model.get_params().keys() == signature(ALSGLS).parameters.keys()
+    assert model.set_params(rank=np.int64(2)) is model
+    assert model.rank_ == model.F_.shape[1] == 1
+    model.fit(*data)
+    assert type(model.rank_) is int
+    assert model.rank_ == model.F_.shape[1] == 2
+    other = clone(model)
+    assert not hasattr(other, "rank_")
+    np.testing.assert_allclose(
+        other.fit(*data).B_list_, ALSGLS(rank=2).fit(*data).B_list_
+    )

@@ -138,13 +138,9 @@ def _validate_rank_parameter(k: Any, N: int, K: int, *, name: str = "k") -> int:
     Raises:
         ValueError: If k is not a valid rank.
     """
-    try:
-        k_int = int(k)
-    except (TypeError, ValueError) as e:
-        raise ValueError(f"{name} must be an integer, got {type(k).__name__}") from e
-
-    if k_int != k:
-        raise ValueError(f"{name} must be an integer, got {k}")
+    if isinstance(k, bool) or not isinstance(k, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {type(k).__name__}")
+    k_int = int(k)
 
     max_rank = min(K, N)
     if not (1 <= k_int <= max_rank):

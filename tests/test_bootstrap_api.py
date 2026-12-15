@@ -178,3 +178,24 @@ def test_auto_rank_never_exceeds_the_identified_rank() -> None:
 
     for K in range(3, 40):
         assert 1 <= _auto_rank(K) <= max_identified_rank(K)
+
+
+def test_bootstrap_uses_settings_from_fit_until_refit() -> None:
+    Xs, Y, _, _ = simulate_sur(N_tr=60, N_te=5, K=6, p=3, k=2, seed=3)
+    system = {str(j): (Y[:, j], x) for j, x in enumerate(Xs)}
+    result = ALSGLSSystem(system, rank=2, lam_B=0.0).fit()
+    model = result.estimator
+    before = model.bootstrap(B=10, seed=7)
+    model.set_params(lam_B=10, max_sweeps=1)
+    for obj in (model, result):
+        after = obj.bootstrap(B=10, seed=7)
+        np.testing.assert_array_equal(after.estimates, before.estimates)
+        np.testing.assert_array_equal(after.tstats, before.tstats)
+
+    updated = model.fit(Xs, Y).bootstrap(B=10, seed=7)
+    fresh = ALSGLS(rank=2, lam_B=10, max_sweeps=1).fit(Xs, Y).bootstrap(B=10, seed=7)
+    np.testing.assert_array_equal(updated.estimates, fresh.estimates)
+    assert not np.array_equal(updated.estimates, before.estimates)
+    np.testing.assert_array_equal(
+        result.bootstrap(B=10, seed=7).estimates, before.estimates
+    )
