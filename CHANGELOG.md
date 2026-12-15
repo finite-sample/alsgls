@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `set_params()` checks every name before applying changes. It can no longer
   overwrite fitted results or methods. After changing `rank`, refit to update
   the fitted rank `rank_` and loadings together.
+- Bootstrap replicates use the solver settings that produced the fitted
+  coefficients, available as `solver_options_` on the estimator. Changing settings for the next fit leaves existing results
+  unchanged.
 
 ## [2.2.0] - 2026-09-03
 

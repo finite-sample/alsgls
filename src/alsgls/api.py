@@ -241,10 +241,11 @@ class ALSGLS:
 
         rank_selection_results: list[dict[str, Any]] | None = None
 
+        solver_options = self.als_kwargs()
         mode = self.rank if isinstance(self.rank, str) else None
         if mode == "bic":
             k, rank_selection_results = select_rank_bic(
-                X_list, Y_arr, k_candidates=self.rank_candidates, **self.als_kwargs()
+                X_list, Y_arr, k_candidates=self.rank_candidates, **solver_options
             )
         elif mode == "cv":
             k, rank_selection_results = select_rank_cv(
@@ -253,7 +254,7 @@ class ALSGLS:
                 k_candidates=self.rank_candidates,
                 n_folds=self.cv_folds,
                 random_state=self.cv_random_state,
-                **self.als_kwargs(),
+                **solver_options,
             )
         elif mode == "auto" or self.rank is None:
             k = _auto_rank(K)
@@ -262,8 +263,9 @@ class ALSGLS:
 
         k = _validate_rank_parameter(k, N, K, name="rank")
 
-        B_list, F, D, mem_mb, info = als_gls(X_list, Y_arr, k=k, **self.als_kwargs())
+        B_list, F, D, mem_mb, info = als_gls(X_list, Y_arr, k=k, **solver_options)
 
+        self.solver_options_ = solver_options
         self.B_list_ = B_list
         self.F_ = F
         self.D_ = D
@@ -399,7 +401,7 @@ class ALSGLS:
             F=self.F_,
             D=self.D_,
             k=self.rank_,
-            als_kwargs=self.als_kwargs(),
+            als_kwargs=self.solver_options_,
             B=B,
             method=method,
             seed=seed,
@@ -624,6 +626,7 @@ class ALSGLSSystemResults:
         """Collect fitted quantities from the model and estimator."""
         self.model = model
         self.estimator = estimator
+        self.solver_options_ = estimator.solver_options_.copy()
         Xs, Y = model.as_arrays()
 
         flattened = [b.ravel() for b in estimator.B_list_ if b.size]
@@ -850,7 +853,6 @@ class ALSGLSSystemResults:
             The bootstrap distribution and the inference built on it.
         """
         Xs, Y = self.model.as_arrays()
-        est = self.estimator
         estimates, tstats = bootstrap_system(
             Xs,
             Y,
@@ -858,7 +860,7 @@ class ALSGLSSystemResults:
             F=self.F,
             D=self.D,
             k=self.rank,
-            als_kwargs=est.als_kwargs(),
+            als_kwargs=self.solver_options_,
             B=B,
             method=method,
             seed=seed,
