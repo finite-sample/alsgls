@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed ranks must be Python or NumPy integers across the estimator, system
+  and direct solver. Use `rank=1` for one factor. Values such as `1.9`, `1.0`,
+  `True` and `"1"` now raise an error at fit time.
+- `set_params()` checks every name before applying changes. It can no longer
+  overwrite fitted results or methods. After changing `rank`, refit to update
+  the fitted rank `rank_` and loadings together.
+
 ## [2.2.0] - 2026-09-03
 
 ### Added

@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 from scipy import stats
 
-from ._validation import max_identified_rank
+from ._validation import _validate_rank_parameter, max_identified_rank
 from .als import als_gls
 from .bootstrap import BootstrapResults, bootstrap_system
 from .kackar_harville import kh_correction
@@ -198,10 +198,15 @@ class ALSGLS:
         }
 
     def set_params(self, **params: Any) -> ALSGLS:
-        """Set estimator hyperparameters in place (scikit-learn protocol)."""
-        for key, value in params.items():
-            if not hasattr(self, key):
+        """Update only constructor parameters. Refit to apply the new values.
+
+        An unknown name leaves all parameters unchanged.
+        """
+        allowed = self.get_params(deep=False)
+        for key in params:
+            if key not in allowed:
                 raise ValueError(f"Unknown parameter {key!r}")
+        for key, value in params.items():
             setattr(self, key, value)
         return self
 
@@ -236,11 +241,12 @@ class ALSGLS:
 
         rank_selection_results: list[dict[str, Any]] | None = None
 
-        if self.rank == "bic":
+        mode = self.rank if isinstance(self.rank, str) else None
+        if mode == "bic":
             k, rank_selection_results = select_rank_bic(
                 X_list, Y_arr, k_candidates=self.rank_candidates, **self.als_kwargs()
             )
-        elif self.rank == "cv":
+        elif mode == "cv":
             k, rank_selection_results = select_rank_cv(
                 X_list,
                 Y_arr,
@@ -249,13 +255,12 @@ class ALSGLS:
                 random_state=self.cv_random_state,
                 **self.als_kwargs(),
             )
-        elif self.rank == "auto" or self.rank is None:
+        elif mode == "auto" or self.rank is None:
             k = _auto_rank(K)
         else:
-            k = int(self.rank)
+            k = self.rank
 
-        if not (1 <= k <= min(K, N)):
-            raise ValueError(f"rank must be in [1, min(K={K}, N={N})]")
+        k = _validate_rank_parameter(k, N, K, name="rank")
 
         B_list, F, D, mem_mb, info = als_gls(X_list, Y_arr, k=k, **self.als_kwargs())
 
