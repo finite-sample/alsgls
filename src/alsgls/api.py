@@ -658,10 +658,22 @@ class ALSGLSSystemResults:
         )
         return pd.Series(self.params, index=mi)
 
-    def predict(
-        self, exog: Mapping[Any, Any] | Sequence[Any] | None = None
-    ) -> np.ndarray:
-        """Predict fitted values, for the training design or new ``exog``."""
+    def _design(
+        self, exog: Mapping[Any, Any] | Sequence[Any] | None
+    ) -> list[np.ndarray]:
+        """Return one design matrix per equation, checked against the fit.
+
+        Args:
+            exog: None for the training design, a mapping from equation name
+                to design matrix, or a sequence in equation order.
+
+        Returns:
+            The design matrices, in equation order.
+
+        Raises:
+            ValueError: If design matrices are not supplied for every
+                equation, or one has the wrong number of columns.
+        """
         if exog is None:
             Xs = [eq.X for eq in self.model.equations]
         else:
@@ -677,7 +689,13 @@ class ALSGLSSystemResults:
                 if arr.shape[1] != eq.X.shape[1]:
                     raise ValueError("Design matrix has incompatible number of columns")
                 Xs.append(arr)
-        return XB_from_Blist(Xs, self.B_list)
+        return Xs
+
+    def predict(
+        self, exog: Mapping[Any, Any] | Sequence[Any] | None = None
+    ) -> np.ndarray:
+        """Predict fitted values, for the training design or new ``exog``."""
+        return XB_from_Blist(self._design(exog), self.B_list)
 
     def summary_dict(self) -> dict[str, Any]:
         """Return the headline fit statistics as a plain dict."""
@@ -782,27 +800,9 @@ class ALSGLSSystemResults:
 
         Returns:
             PredictionResults: Object with predicted_mean, se_mean, se_obs,
-            and interval methods.
-
-        Raises:
-            ValueError: If design matrices are not supplied for every equation, or
-                one has the wrong number of columns.
+            and interval methods. Invalid ``exog`` raises as in ``predict``.
         """
-        if exog is None:
-            Xs = [eq.X for eq in self.model.equations]
-        else:
-            if isinstance(exog, Mapping):
-                items = [exog[eq.name] for eq in self.model.equations]
-            else:
-                items = list(exog)
-            if len(items) != len(self.model.equations):
-                raise ValueError("Expected design matrices for all equations")
-            Xs = []
-            for item, eq in zip(items, self.model.equations, strict=False):
-                arr = _asarray_2d(item)
-                if arr.shape[1] != eq.X.shape[1]:
-                    raise ValueError("Design matrix has incompatible number of columns")
-                Xs.append(arr)
+        Xs = self._design(exog)
 
         alpha = _check_alpha(alpha)
         predicted_mean = XB_from_Blist(Xs, self.B_list)

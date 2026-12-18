@@ -5,25 +5,38 @@ build-backend = "uv_build"
 [project]
 name = "alsgls"
 version = "2.2.0"
-description = "Type-safe lightweight low-rank+diagonal GLS/SUR solver via ALS"
+description = "Feasible GLS for large covariance matrices, using a low-rank factor model fit by alternating least squares"
 readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "Gaurav Sood" }]
 license = "MIT"
 license-files = ["LICENSE"]
 classifiers = [
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
   "numpy>=2.4.6",
   "scipy>=1.17.1",
+]
+keywords = [
+    "generalized least squares",
+    "gls",
+    "seemingly unrelated regression",
+    "factor analysis",
+    "low-rank covariance",
+    "econometrics",
 ]
 
 [project.urls]
 Homepage = "https://github.com/finite-sample/alsgls"
 Documentation = "https://finite-sample.github.io/alsgls/"
 Repository = "https://github.com/finite-sample/alsgls"
+Issues = "https://github.com/finite-sample/alsgls/issues"
+Changelog = "https://github.com/finite-sample/alsgls/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 pandas = ["pandas>=2.2.3"]
