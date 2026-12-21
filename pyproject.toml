@@ -46,7 +46,7 @@ module-name = "alsgls"
 
 [dependency-groups]
 dev = [
-  "ruff>=0.16.4",
+  "ruff>=0.17.7",
   "pyright>=1.1.390",
   "pydoclint>=0.5",
   "pre-commit>=4",
@@ -60,7 +60,7 @@ test = [
   "pytest-cov>=6",
   # An independent implementation of the same covariance estimator, used as an
   # external check on the Sigma step. Test-only; not needed to use alsgls.
-  "scikit-learn>=1.4",
+  "scikit-learn>=1.10.0",
 ]
 docs = [
   "sphinx>=8",
