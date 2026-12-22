@@ -697,9 +697,49 @@ class ALSGLSSystemResults:
         """Predict fitted values, for the training design or new ``exog``."""
         return XB_from_Blist(self._design(exog), self.B_list)
 
-    def summary_dict(self) -> dict[str, Any]:
-        """Return the headline fit statistics as a plain dict."""
+    def summary_dict(
+        self, alpha: float = 0.05, *, method: str = "kh"
+    ) -> dict[str, Any]:
+        """Return fit statistics and coefficient inference at full precision.
+
+        Args:
+            alpha: Two-sided significance level.
+            method: Coefficient covariance method, "kh" or "plugin".
+
+        Returns:
+            Fit statistics, inference settings and coefficient table.
+        """
+        alpha = _check_alpha(alpha)
+        se = np.sqrt(np.maximum(np.diag(self.covariance(method)), 0.0))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = np.where(se > 0, self.params / se, 0.0)
+        p = 2.0 * stats.t.sf(np.abs(t), self.df_resid)
+        half_width = stats.t.ppf(1 - alpha / 2, self.df_resid) * se
         return {
+            "se_method": method,
+            "se_description": (
+                "Kackar-Harville corrected" if method == "kh" else "df-rescaled plug-in"
+            ),
+            "interval": "two-sided Student t",
+            "confidence_level": 1 - alpha,
+            "df_resid": self.df_resid,
+            "caution": (
+                "Small samples can yield standard errors that are too low. "
+                "Consider bootstrap-t intervals."
+            ),
+            "coefficients": [
+                {
+                    "equation": eq,
+                    "variable": var,
+                    "estimate": float(self.params[i]),
+                    "se": float(se[i]),
+                    "t": float(t[i]),
+                    "p": float(p[i]),
+                    "lower": float(self.params[i] - half_width[i]),
+                    "upper": float(self.params[i] + half_width[i]),
+                }
+                for i, (eq, var) in enumerate(self.param_labels)
+            ],
             "rank": self.rank,
             "nobs": self.model.nobs,
             "keqs": self.model.keqs,
@@ -875,17 +915,18 @@ class ALSGLSSystemResults:
             df=self._resid_df(),
         )
 
-    def summary(self, alpha: float = 0.05) -> str:
+    def summary(self, alpha: float = 0.05, *, method: str = "kh") -> str:
         """Text summary of estimation results (statsmodels-style).
 
         Args:
             alpha: Significance level for confidence intervals
+            method: Coefficient covariance method, "kh" or "plugin".
 
         Returns:
             str: Formatted summary table
         """
         alpha = _check_alpha(alpha)
-        ci = self.conf_int(alpha)
+        report = self.summary_dict(alpha, method=method)
         lines = []
         sep = "=" * 78
         lines.append(sep)
@@ -894,6 +935,9 @@ class ALSGLSSystemResults:
         lines.append(f"Observations: {self.model.nobs}")
         lines.append(f"Equations: {self.model.keqs}")
         lines.append(f"Factor rank: {self.rank}")
+        lines.append(f"Standard errors: {report['se_description']}")
+        lines.append(f"Intervals: {report['interval']} (df={report['df_resid']})")
+        lines.append(report["caution"])
         lines.append(f"Log-Likelihood: {self.loglike:.2f}")
         lines.append("-" * 78)
         header = f"{'Parameter':<40} {'Coef':>10} {'Std Err':>10} {'t':>8} {'P>|t|':>8}"
@@ -904,10 +948,8 @@ class ALSGLSSystemResults:
             label = f"{eq_name}:{var_name}"
             if len(label) > 38:
                 label = label[:35] + "..."
-            coef = self.params[i]
-            se = self.bse[i]
-            t = self.tvalues[i]
-            p = self.pvalues[i]
+            row = report["coefficients"][i]
+            coef, se, t, p = row["estimate"], row["se"], row["t"], row["p"]
             line = f"{label:<40} {coef:>10.4f} {se:>10.4f} {t:>8.2f} {p:>8.4f}"
             lines.append(line)
 
@@ -922,7 +964,8 @@ class ALSGLSSystemResults:
             label = f"{eq_name}:{var_name}"
             if len(label) > 38:
                 label = label[:35] + "..."
-            line = f"{label:<40} {ci[i, 0]:>10.4f} {ci[i, 1]:>10.4f}"
+            row = report["coefficients"][i]
+            line = f"{label:<40} {row['lower']:>10.4f} {row['upper']:>10.4f}"
             lines.append(line)
         lines.append(sep)
 
