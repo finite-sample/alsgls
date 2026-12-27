@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refitting invalidates both coefficient covariance caches. A failed refit
+  preserves the previous fit. Stored designs are isolated from caller edits.
+  Prediction checks labeled predictor order and MSE checks matching shapes.
+- Bootstrap-t inference uses plug-in standard errors for parent and draws.
+  It requires at least two draws and reports convergence for each.
+- The solver uses the penalized objective throughout, checks the returned
+  coefficients and uses one consistent diagonal variance in every unit.
+  The default sweep limit is 100. Rank selection excludes unconverged fits.
+- Ridge covariance propagates noise through the penalized coefficient map.
+  The first-order correction uses the same map and fitted weights.
+- The industry example reads source labels and missing values. Benchmarks
+  compare separate OLS, factor GLS and unrestricted SUR on the same data.
+  The reported factor storage excludes temporary and inference allocations.
+
 - Fixed ranks must be Python or NumPy integers across the estimator, system
   and direct solver. Use `rank=1` for one factor. Values such as `1.9`, `1.0`,
   `True` and `"1"` now raise an error at fit time.

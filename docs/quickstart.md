@@ -1,15 +1,6 @@
 # Quick Start Guide
 
-```{include} _snippets/installation.md
-```
-
-For development, clone the repository and install in editable mode:
-
-```bash
-git clone https://github.com/finite-sample/alsgls.git
-cd alsgls
-pip install -e .
-```
+Install with `pip install alsgls`.
 
 ## Basic Usage
 
@@ -57,7 +48,7 @@ The fitted estimator exposes
 ### Making Predictions
 
 Use `alsgls.ALSGLS.predict` and `alsgls.ALSGLS.score` to evaluate on
-held-out data. `score` returns the negative Gaussian log-likelihood per
+held-out data. `score` returns the Gaussian log-likelihood per
 observation (larger is better).
 
 ```python
@@ -68,7 +59,7 @@ print(f"Test NLL per observation: {-test_score:.4f}")
 
 ### Statsmodels-style System API
 
-To mirror `statsmodels` and `linearmodels` SUR interfaces, use
+For named equations, use
 `alsgls.ALSGLSSystem` with a dictionary mapping equation names to
 `(y, X)` pairs:
 
@@ -103,29 +94,16 @@ print(f"Test MSE: {mse(Y_te, Y_pred):.6f}")
 print(f"Sweeps used: {len(als.info_['nll_trace']) - 1}")
 ```
 
-Earlier versions of this example also fitted a dense EM baseline through
-`em_gls`. That function was removed in 1.0: it optimizes the same likelihood
-and produces statistically indistinguishable estimates, at a cost growing with
-the square of the number of equations. See [ALS vs EM](als_vs_em.md) for the
-comparison behind that decision.
+## Defaults and troubleshooting
 
-## Defaults and Troubleshooting
+Compare `rank="auto"` with a small set of ranks chosen by BIC or
+cross-validation. When the coefficients are the target, also compare to
+separate OLS fits. A good joint density need not give the best slopes.
 
-- **Rank heuristic** – The estimator uses `min(8, ceil(K / 10))` when
-  `rank="auto"`; raise the rank if residual correlations persist, or lower it
-  to avoid overfitting tiny samples.
-- **Ridge parameter** – `lam_B` defaults to `1e-3`, applied relative to the
-  residual variance scale so the fit does not depend on the units of `Y`. Increase
-  them if the CG solver reports many iterations or the NLL trace stagnates.
-- **Diagonal floor** – `d_floor` keeps the diagonal noise positive. Tighten it
-  (e.g. `1e-6`) in ill-conditioned problems to prevent breakdowns.
-- **Stopping criteria** – ALS stops when the relative improvement in the NLL is
-  below `rel_tol` (default `1e-6`) or when `max_sweeps` is reached. Inspect
-  `info_["nll_trace"]` to see the likelihood per sweep, and
-  `info_["sigma_iters"]` for the inner alternation counts.
+Check `info_["converged"]`. Inspect `info_["objective_trace"]` for the
+penalized loss, `info_["cg"]` for the final coefficient solve and
+`info_["sigma_steps"]` for the covariance optimizer. If the sweep limit binds,
+increase `max_sweeps`. If the coefficient solve fails, check predictor
+scaling and collinearity. Raising `lam_B` changes the estimator.
 
-## Next Steps
-
-- Read about the [mathematical background](mathematical_background.md) behind the algorithms
-- Learn about the differences in [ALS vs EM](als_vs_em.md) approaches  
-- Explore more detailed [examples](examples.md) and use cases
+Read the [methods](formal_methods.md) or try the [examples](examples.md).
