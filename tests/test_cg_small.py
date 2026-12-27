@@ -71,3 +71,26 @@ def test_cg_matches_dense_beta_solve():
     beta_cg, _ = cg_solve(A_mv, b_dense, x0=b0, maxit=5000, tol=1e-10, M_pre=M_pre)
 
     assert np.allclose(beta_cg, beta_dense, rtol=RTOL, atol=ATOL)
+
+
+def test_cg_accepts_exact_start_and_zero_rhs():
+    A = np.diag([1.0, 2.0])
+    x0 = np.array([3.0, 4.0])
+    for expected in (x0, np.zeros_like(x0)):
+        x, info = cg_solve(A.__matmul__, A @ expected, x0=x0)
+        np.testing.assert_array_equal(x, expected)
+        assert info == {
+            "iterations": 0,
+            "residual": 0.0,
+            "converged": True,
+            "status": 0,
+        }
+
+
+def test_cg_reports_true_residual_at_iteration_limit():
+    A = np.diag([1.0, 3.0])
+    b = np.ones(2)
+    x, info = cg_solve(A.__matmul__, b, maxit=1)
+    assert info["iterations"] == 1
+    assert info["residual"] > 0
+    np.testing.assert_allclose(info["residual"], np.linalg.norm(b - A @ x))

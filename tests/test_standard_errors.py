@@ -11,45 +11,12 @@ bottom of this file as Monte Carlo studies, using
 `simcheck <https://github.com/finite-sample/simcheck>`_ in the style of
 ``tests/test_econometrics.py``.
 
-**What the plug-in is.** ``cov_params`` is ``(X' S_c^-1 X + lam I)^-1`` with
-``S_c`` the estimated ``FF' + diag(D)`` after the residual degrees-of-freedom
-rescale every SUR package applies. It is the variance of a GLS estimator whose
-covariance is *known*. Ours is estimated from the same data, and that costs in
-two ways, which Freedman and Peters (1984, JASA 79, Theorem 1) order as
-``var(beta_FGLS) > var(beta_GLS) > E[reported var]``. An oracle experiment on
-this file's fixture splits the measured shortfall exactly: at n = 20 the se
-ratio of 0.69 is 0.77 (the plug-in's bias at S_hat; Jensen, since the formula
-is concave in S) times 0.88 (the extra spread feasible GLS has over GLS at the
-true S, which no formula at a fixed S_hat can see). The oracle at the true S is
-calibrated at 1.03, so the linear algebra is right and its inputs are not.
-
-**The fixture.** Four equations, three regressors each, rank 1. It used to be
-rank 2, which K = 4 does not identify: the factor model would spend 11
-parameters on a covariance with 10 free entries (Ledermann's bound, factanal
-df = -1), the likelihood has a ridge of maxima, and every number this module
-recorded before was measured on a S the data could not pin down. ``als_gls``
-now refuses that geometry.
-
-**Measured, at rank 1, 100 replicates, B = 199** (``se ratio`` is mean reported
-SE over the actual spread; ``width`` is mean interval width over what a
-correctly calibrated normal interval would have):
-
-    n = 20                se ratio  coverage  size   width
-    plug-in (df-rescaled)   0.83      0.875    0.105   0.83
-    bootstrap-t, parametric 0.81      0.930    0.050   1.00
-    bootstrap-t, residual   0.86      0.928    0.045   1.00
-    bootstrap-t, wild       0.85      0.898    0.068   0.93
-    3-sigma band                   [0.885, 1]  [0, 0.115]
-
-The plug-in fails both gates. The parametric bootstrap-t interval passes both,
-with size exactly at nominal and width at 1.00 -- it is calibrated and it is
-not vacuous. Note the bootstrap's own ``se ratio`` is still 0.81: the bootstrap
-*standard error* is biased down (Freedman and Peters measured 20-30%), because
-each replicate is drawn from a S_hat that is too small. The studentised
-interval does not care, because the plug-in is biased the same way inside each
-replicate as in the sample, and the quantiles absorb it. That is why the
-interval, not the SE, is the calibrated object (Rilstone and Veall 1996;
-Fiebig and Kim 2000; Horowitz 2019).
+The four-equation, rank-one fixture uses three predictors per equation.
+The plug-in comparator holds the fitted weights and effective penalty fixed.
+The public default adds a first-order adjustment for estimating the weights.
+The bootstrap uses the plug-in for both parent and simulated t statistics.
+Evaluate each coefficient across independent datasets. Treat approximate
+coverage in this fixture as evidence about this design only.
 
 **Why that is a property of the estimator and not of the study.** The same
 replicates are also fitted by equation-by-equation OLS. Marginally, equation j's
@@ -727,7 +694,7 @@ def _mc_studies(n, reps=MC_REPS, seed=0):
         system = {f"eq{j}": (Y[:, j], Xs[j]) for j in range(MC_K)}
         # lam_B=0: a ridge penalty biases the coefficients on purpose and is not
         # reflected in cov_params either, which would confound the two defects.
-        fitted = ALSGLSSystem(system, rank=MC_RANK, lam_B=0.0, max_sweeps=12).fit()
+        fitted = ALSGLSSystem(system, rank=MC_RANK, lam_B=0.0).fit()
         # Both covariance methods on the same fit: "kh" is what bse reports,
         # "plugin" is what linearmodels, systemfit and Stata would.
         quantile = stats.t.ppf(0.975, fitted.df_resid)
@@ -1031,14 +998,15 @@ def _mc_bootstrap_study(n, reps=BOOT_REPS, B=BOOT_B, method=BOOT_METHOD, seed=0)
         rng = np.random.default_rng(child)
         Y = _mc_draw(rng, Xs, B_true, F, D)
         system = {f"eq{j}": (Y[:, j], Xs[j]) for j in range(MC_K)}
-        fitted = ALSGLSSystem(system, rank=MC_RANK, lam_B=0.0, max_sweeps=12).fit()
+        fitted = ALSGLSSystem(system, rank=MC_RANK, lam_B=0.0).fit()
 
         r = rec["plugin"]
         r["est"][i] = fitted.params
-        r["se"][i] = fitted.bse
-        r["lo"][i] = fitted.params - quantile * fitted.bse
-        r["hi"][i] = fitted.params + quantile * fitted.bse
-        r["rej"][i] = fitted.pvalues < 0.05
+        plugin = np.sqrt(np.diag(fitted.covariance("plugin")))
+        r["se"][i] = plugin
+        r["lo"][i] = fitted.params - quantile * plugin
+        r["hi"][i] = fitted.params + quantile * plugin
+        r["rej"][i] = np.abs(fitted.params) > quantile * plugin
 
         boot = fitted.bootstrap(
             B=B, method=method, seed=int(child.generate_state(1)[0])
@@ -1069,26 +1037,13 @@ def _mc_bootstrap_study(n, reps=BOOT_REPS, B=BOOT_B, method=BOOT_METHOD, seed=0)
 
 
 def test_bootstrap_t_intervals_pass_the_coverage_gate():
-    """The percentile-t interval covers at the nominal rate where the plug-in does not.
-
-    Same draws, same n = 20. Two assertions, and the second is the one that
-    discriminates. First, the bootstrap's mean coverage over the tracked
-    coefficients sits inside the 3-sigma band, measured 0.93 against a floor of
-    0.885 at 100 replicates. Second, and paired on identical draws, it exceeds
-    the plug-in's by a margin: measured +0.055, gated at +0.02. Sabotaging the
-    bootstrap to return the plug-in interval passes the first assertion on these
-    draws and fails the second by construction, which is why the second exists.
-
-    The parametric scheme was chosen because it had the best size of the three
-    (0.050 against 0.045 residual and 0.068 wild) and a width ratio of 1.00.
-    """
+    """Check coverage for each slope and the paired mean gain over plug-in."""
     study = _mc_bootstrap_study(MC_SMALL_N)
     boot = _mean_over(study["boot"], MC_TRACKED, "coverage")
     plugin = _mean_over(study["plugin"], MC_TRACKED, "coverage")
     low, _ = binomial_band(0.95, study["boot"][MC_TRACKED[0]].reps)
-    assert boot >= low, (
-        f"bootstrap-t mean coverage {boot:.3f} below the floor {low:.3f}"
-    )
+    for index in MC_TRACKED:
+        assert study["boot"][index].coverage >= low, index
     assert boot - plugin > 0.02, (
         f"bootstrap-t coverage {boot:.3f} is not above the plug-in's {plugin:.3f} "
         "on the same draws"
@@ -1096,20 +1051,13 @@ def test_bootstrap_t_intervals_pass_the_coverage_gate():
 
 
 def test_bootstrap_t_tests_pass_the_size_gate():
-    """A 5% bootstrap-t test rejects a true null 5% of the time at n = 20.
-
-    Measured mean size over the null coefficients 0.05 against a 3-sigma
-    ceiling of 0.115 at 100 replicates. The paired assertion is the one that
-    discriminates: the plug-in rejects 0.11 on the same draws, a gap of 0.06,
-    gated at 0.02. See the coverage test for why the level alone is not enough.
-    """
+    """Check each null rejection rate and the paired mean gap from plug-in."""
     study = _mc_bootstrap_study(MC_SMALL_N)
     boot = _mean_over(study["boot"], MC_NULLS, "rejection_rate")
     plugin = _mean_over(study["plugin"], MC_NULLS, "rejection_rate")
     _, high = binomial_band(0.05, study["boot"][MC_NULLS[0]].reps)
-    assert boot <= high, (
-        f"bootstrap-t mean size {boot:.3f} above the ceiling {high:.3f}"
-    )
+    for index in MC_NULLS:
+        assert study["boot"][index].rejection_rate <= high, index
     assert plugin - boot > 0.02, (
         f"bootstrap-t size {boot:.3f} is not below the plug-in's {plugin:.3f} on the "
         "same draws"
@@ -1118,32 +1066,13 @@ def test_bootstrap_t_tests_pass_the_size_gate():
 
 @pytest.mark.parametrize("index", MC_TRACKED)
 def test_bootstrap_t_intervals_are_not_vacuous(index):
-    """Covering by being wide is not calibration.
-
-    simcheck's ``assert_intervals_informative`` exists because a previous
-    package shipped an inflation heuristic that drove the reported standard
-    error to 3e7 times the estimation error while coverage stayed high. The
-    percentile-t interval's mean width is 1.00 times what a correctly
-    calibrated normal interval would have, so this passes with room; the gate
-    is here so that it keeps passing.
-
-    Args:
-        index: Which coefficient to track.
-    """
+    """Reject intervals whose width makes nominal coverage uninformative."""
     study = _mc_bootstrap_study(MC_SMALL_N)["boot"][index]
     assert_intervals_informative(study, 0.95, f"bootstrap-t coefficient {index}")
 
 
 def test_the_bootstrap_standard_error_is_not_the_calibrated_object():
-    """``bse`` from the bootstrap is still short; the interval is what is calibrated.
-
-    Freedman and Peters (1984) measured the bootstrap standard error 20-30%
-    short in their SUR design, because each replicate is drawn from a
-    ``Sigma_hat`` that is itself too small. Measured here 0.81 to 0.86 of the
-    actual spread. This records that fact so that nobody reads ``boot.bse`` as
-    a calibrated number: the studentised quantiles absorb the bias, the raw
-    spread of the replicates does not.
-    """
+    """Measure the shortfall in raw bootstrap spread on this fixture."""
     studies = _mc_bootstrap_study(MC_SMALL_N)["boot"]
     ratio = _mean_over(studies, MC_TRACKED, "se_ratio")
     assert 0.7 < ratio < 0.95, f"bootstrap se ratio {ratio:.3f}"

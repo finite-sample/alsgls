@@ -12,13 +12,11 @@ from scipy import stats
 from ._validation import _validate_rank_parameter, max_identified_rank
 from .als import als_gls
 from .bootstrap import BootstrapResults, bootstrap_system
-from .kackar_harville import kh_correction
+from .kackar_harville import coefficient_covariance
 from .metrics import nll_per_row
 from .ops import (
     XB_from_Blist,
     compute_prediction_variance,
-    compute_XtSigmaInvX,
-    df_rescaled,
 )
 from .rank_selection import select_rank_bic, select_rank_cv
 
@@ -47,54 +45,42 @@ def _check_alpha(alpha: float) -> float:
     return float(alpha)
 
 
-#: Covariance estimators ``covariance()`` accepts.
-COV_METHODS = ("kh", "plugin")
-
-
-def _coefficient_covariance(
-    Xs: list[np.ndarray],
-    F: np.ndarray,
-    D: np.ndarray,
-    n: int,
-    lam_B_eff: float,
-    method: str,
-) -> np.ndarray:
-    """The covariance of ``beta_hat`` by either method, shared by both estimators.
-
-    ``"plugin"`` is ``(X' Sigma_c^-1 X + lam I)^-1`` with ``Sigma_c`` the fitted
-    covariance after the residual degrees-of-freedom rescale every SUR package
-    applies (linearmodels ``debiased=True``, systemfit ``"geomean"``, Stata
-    ``dfk``). It is the variance of a GLS estimator whose covariance is known.
-
-    ``"kh"`` adds the Kackar-Harville term for the covariance being estimated,
-    ``Phi + Lambda`` with ``Lambda = sum_ij W_ij Phi (Q_ij - P_i Phi P_j) Phi``,
-    evaluated at the same rescaled ``Sigma_c``. See :mod:`alsgls.kackar_harville`
-    for what it does and does not fix.
+def _design_matrix(x: Any, columns: list[Any] | None) -> np.ndarray:
+    """Check names before dropping a labeled matrix's column information.
 
     Args:
-        Xs: Design matrices.
-        F: Fitted factor loadings.
-        D: Fitted diagonal variances.
-        n: Rows per equation.
-        lam_B_eff: The effective ridge the fit charged.
-        method: ``"kh"`` or ``"plugin"``.
+        x: New design matrix.
+        columns: Column names at fit time, if supplied.
 
     Returns:
-        The ``(p_total, p_total)`` covariance.
+        A numeric design in training order.
 
     Raises:
-        ValueError: If ``method`` is not one of :data:`COV_METHODS`.
+        ValueError: If a labeled design changed its columns or their order.
     """
-    if method not in COV_METHODS:
-        raise ValueError(f"method must be one of {COV_METHODS}, got {method!r}")
-    # The fit charged lam_B / var_ref, so the variance has to charge the same
-    # thing; using the nominal lam_B here would report the variance of an
-    # estimator that was never computed.
-    Fc, Dc = df_rescaled(F, D, n, [X.shape[1] for X in Xs])
-    if method == "plugin":
-        return np.linalg.inv(compute_XtSigmaInvX(Xs, Fc, Dc, lam_B=lam_B_eff))
-    Phi, Lam = kh_correction(Xs, Fc, Dc, lam_B=lam_B_eff)
-    return Phi + Lam
+    if columns is not None and hasattr(x, "columns") and list(x.columns) != columns:
+        raise ValueError("Design columns must match the training names and order")
+    return _asarray_2d(x)
+
+
+def _feature_names(x: Any) -> list[Any] | None:
+    """Record an unambiguous column order when names are available.
+
+    Args:
+        x: Training matrix.
+
+    Returns:
+        Ordered column labels, or None for an unlabeled array.
+
+    Raises:
+        ValueError: If the labels are ambiguous.
+    """
+    if not hasattr(x, "columns"):
+        return None
+    names = list(x.columns)
+    if len(names) != len(set(names)):
+        raise ValueError("Training column names must be unique")
+    return names
 
 
 def _auto_rank(num_equations: int) -> int:
@@ -141,7 +127,7 @@ class ALSGLS:
         cv_folds: int = 5,
         cv_random_state: int | None = None,
         lam_B: float = 1e-3,
-        max_sweeps: int = 12,
+        max_sweeps: int = 100,
         rel_tol: float = 1e-6,
         d_floor: float = 1e-8,
         cg_maxit: int = 800,
@@ -161,7 +147,7 @@ class ALSGLS:
                 initial residual variance so the fit does not depend on the
                 units of Y.
             max_sweeps: Maximum number of alternating sweeps.
-            rel_tol: Relative decrease in the negative log-likelihood below
+            rel_tol: Relative decrease in the normalized penalized loss below
                 which the sweeps stop early.
             d_floor: Floor on each diagonal variance, as a fraction of the mean
                 initial residual variance.
@@ -226,7 +212,8 @@ class ALSGLS:
 
     def fit(self, Xs: Sequence[Any], Y: Any) -> ALSGLS:
         """Fit the GLS system, selecting the rank first when requested."""
-        X_list = [_asarray_2d(X) for X in Xs]
+        names = [_feature_names(X) for X in Xs]
+        X_list = [_asarray_2d(X).copy() for X in Xs]
         Y_arr = _asarray_2d(Y)
 
         N, K = Y_arr.shape
@@ -265,6 +252,9 @@ class ALSGLS:
 
         B_list, F, D, mem_mb, info = als_gls(X_list, Y_arr, k=k, **solver_options)
 
+        # Commit the new fit only after validation and estimation succeeded.
+        self._covariance_cache: dict[str, np.ndarray] = {}
+        self._feature_names = names
         self.solver_options_ = solver_options
         self.B_list_ = B_list
         self.F_ = F
@@ -300,9 +290,12 @@ class ALSGLS:
     def predict(self, Xs: Sequence[Any]) -> np.ndarray:
         """Predict responses for new design matrices, one per equation."""
         self._ensure_fitted()
-        X_list = [_asarray_2d(X) for X in Xs]
-        if len(X_list) != len(self.B_list_):
+        if len(Xs) != len(self.B_list_):
             raise ValueError("Number of design matrices does not match fitted model")
+        X_list = [
+            _design_matrix(X, names)
+            for X, names in zip(Xs, self._feature_names, strict=True)
+        ]
         for j, (X, B) in enumerate(zip(X_list, self.B_list_, strict=False)):
             if X.shape[1] != B.shape[0]:
                 raise ValueError(
@@ -330,13 +323,10 @@ class ALSGLS:
     def covariance(self, method: str = "kh") -> np.ndarray:
         """Covariance of the coefficients by the named method.
 
-        ``"kh"`` (default) is the Kackar-Harville corrected covariance, which
-        accounts for ``Sigma`` being estimated; ``"plugin"`` is the df-rescaled
-        plug-in that linearmodels, systemfit and Stata report. Measured on the
-        test suite's 4-equation, rank-1 fixture, the reported standard error is
-        0.85 (plug-in) and 0.89 (kh) of the actual spread at ``n = 20``, and
-        0.94 / 0.96 at ``n = 40``. Neither is calibrated at ``n = 20``; for
-        that use :meth:`bootstrap`.
+        The plug-in method holds the fitted weights fixed. The default
+        Kackar-Harville method adds a first-order adjustment for estimating
+        them. Both hold the effective ridge penalty and rank fixed. Neither
+        corrects shrinkage bias or guarantees nominal interval coverage.
 
         Args:
             method: ``"kh"`` or ``"plugin"``.
@@ -348,7 +338,7 @@ class ALSGLS:
             RuntimeError: If the training designs were not stored.
         """
         self._ensure_fitted()
-        cache = self.__dict__.setdefault("_covariance_cache", {})
+        cache = self._covariance_cache
         if method not in cache:
             Xs = getattr(self, "_training_Xs", None)
             if Xs is None:
@@ -356,9 +346,10 @@ class ALSGLS:
                     "Training design matrices not stored. "
                     "covariance() requires re-fitting or use ALSGLSSystem."
                 )
-            cache[method] = _coefficient_covariance(
+            cache[method] = coefficient_covariance(
                 Xs, self.F_, self.D_, self.n_obs_, self.info_["lam_B_eff"], method
             )
+            cache[method].setflags(write=False)
         return cache[method]
 
     @property
@@ -371,20 +362,16 @@ class ALSGLS:
     ) -> BootstrapResults:
         """Bootstrap the whole fit and return studentised (bootstrap-t) inference.
 
-        Each replicate refits ``F``, ``D`` and ``beta`` on resampled data, which
-        is what captures the part of the sampling variance the plug-in
-        :attr:`cov_params_` cannot: that ``Sigma`` is estimated. The
-        calibrated object is the percentile-t interval, not the bootstrap
-        standard error; see :class:`~alsgls.bootstrap.BootstrapResults`.
+        Refit coefficients and covariance at the selected rank. Both parent
+        and replicate t statistics use plug-in standard errors. Inspect
+        the returned convergence flags before interpreting the intervals.
 
         Args:
-            B: Number of replicates. ``999`` makes ``0.05 * (B + 1)`` an integer,
-                which is what a 95% percentile interval wants; ``199`` is enough
-                if only the standard errors are of interest.
+            B: Number of replicates, at least two. Use many for tail quantiles.
             method: ``"parametric"`` draws errors from the fitted
                 ``F F' + diag(D)``; ``"wild"`` multiplies each residual row by
                 a Rademacher sign; ``"residual"`` resamples whole residual rows.
-                The last two make no distributional assumption.
+                All schemes assume independent rows.
             seed: Seed for the replicate stream; the same seed gives the same
                 replicates.
 
@@ -394,7 +381,7 @@ class ALSGLS:
         self._ensure_fitted()
         Xs = self._training_Xs
         Y = XB_from_Blist(Xs, self.B_list_) + self.training_residuals_
-        estimates, tstats = bootstrap_system(
+        estimates, tstats, converged = bootstrap_system(
             Xs,
             Y,
             B_list=self.B_list_,
@@ -407,12 +394,13 @@ class ALSGLS:
             seed=seed,
         )
         params = np.concatenate([b.ravel() for b in self.B_list_])
-        se = np.sqrt(np.maximum(np.diag(self.cov_params_), 0.0))
+        se = np.sqrt(np.maximum(np.diag(self.covariance("plugin")), 0.0))
         return BootstrapResults(
             params=params,
             se_plugin=se,
             estimates=estimates,
             tstats=tstats,
+            converged=converged,
             method=method,
             seed=seed,
             df=self._resid_df(),
@@ -447,9 +435,12 @@ class ALSGLS:
         if return_type not in ("prediction", "confidence"):
             raise ValueError("return_type must be 'prediction' or 'confidence'")
 
-        X_list = [_asarray_2d(X) for X in Xs]
-        if len(X_list) != len(self.B_list_):
+        if len(Xs) != len(self.B_list_):
             raise ValueError("Number of design matrices does not match fitted model")
+        X_list = [
+            _design_matrix(X, names)
+            for X, names in zip(Xs, self._feature_names, strict=True)
+        ]
         for j, (X, B) in enumerate(zip(X_list, self.B_list_, strict=False)):
             if X.shape[1] != B.shape[0]:
                 raise ValueError(
@@ -524,6 +515,7 @@ class _SystemEquation:
     y: np.ndarray
     X: np.ndarray
     column_names: list[str]
+    feature_names: list[Any] | None
 
 
 class ALSGLSSystem:
@@ -535,7 +527,7 @@ class ALSGLSSystem:
         *,
         rank: int | str | None = "auto",
         lam_B: float = 1e-3,
-        max_sweeps: int = 12,
+        max_sweeps: int = 100,
         rel_tol: float = 1e-6,
         d_floor: float = 1e-8,
         cg_maxit: int = 800,
@@ -564,12 +556,15 @@ class ALSGLSSystem:
             equations.append(
                 _SystemEquation(
                     name=_eq_name(name, idx),
-                    y=y_arr,
-                    X=X_arr,
+                    y=y_arr.copy(),
+                    X=X_arr.copy(),
+                    feature_names=_feature_names(X),
                     column_names=_column_names(X, X_arr.shape[1]),
                 )
             )
 
+        if len({eq.name for eq in equations}) != len(equations):
+            raise ValueError("Equation names must be unique")
         self._equations = equations
         self.rank = rank
         self.lam_B = lam_B
@@ -626,9 +621,11 @@ class ALSGLSSystemResults:
         """Collect fitted quantities from the model and estimator."""
         self.model = model
         self.estimator = estimator
+        self._covariance_cache: dict[str, np.ndarray] = {}
         self.solver_options_ = estimator.solver_options_.copy()
         Xs, Y = model.as_arrays()
 
+        self._designs = estimator._training_Xs  # noqa: SLF001
         flattened = [b.ravel() for b in estimator.B_list_ if b.size]
         self.params = np.concatenate(flattened) if flattened else np.empty(0)
         self.param_labels = [
@@ -656,7 +653,7 @@ class ALSGLSSystemResults:
         mi = pd.MultiIndex.from_tuples(
             self.param_labels, names=["equation", "variable"]
         )
-        return pd.Series(self.params, index=mi)
+        return pd.Series(self.params.copy(), index=mi)
 
     def _design(
         self, exog: Mapping[Any, Any] | Sequence[Any] | None
@@ -675,7 +672,7 @@ class ALSGLSSystemResults:
                 equation, or one has the wrong number of columns.
         """
         if exog is None:
-            Xs = [eq.X for eq in self.model.equations]
+            Xs = self._designs
         else:
             if isinstance(exog, Mapping):
                 items = [exog[eq.name] for eq in self.model.equations]
@@ -685,7 +682,7 @@ class ALSGLSSystemResults:
                 raise ValueError("Expected design matrices for all equations")
             Xs = []
             for item, eq in zip(items, self.model.equations, strict=False):
-                arr = _asarray_2d(item)
+                arr = _design_matrix(item, eq.feature_names)
                 if arr.shape[1] != eq.X.shape[1]:
                     raise ValueError("Design matrix has incompatible number of columns")
                 Xs.append(arr)
@@ -704,6 +701,7 @@ class ALSGLSSystemResults:
             "nobs": self.model.nobs,
             "keqs": self.model.keqs,
             "mem_mb_est": self.mem_mb_est,
+            "converged": self.info["converged"],
             "nll_per_row": self.nll_per_row,
             "loglike": self.loglike,
         }
@@ -711,13 +709,10 @@ class ALSGLSSystemResults:
     def covariance(self, method: str = "kh") -> np.ndarray:
         """Covariance of the coefficients by the named method.
 
-        ``"kh"`` (default) is the Kackar-Harville corrected covariance, which
-        accounts for ``Sigma`` being estimated; ``"plugin"`` is the df-rescaled
-        plug-in that linearmodels, systemfit and Stata report. Measured on the
-        test suite's 4-equation, rank-1 fixture, the reported standard error is
-        0.85 (plug-in) and 0.89 (kh) of the actual spread at ``n = 20``, and
-        0.94 / 0.96 at ``n = 40``. Neither is calibrated at ``n = 20``; for
-        that use :meth:`bootstrap`.
+        The plug-in method holds the fitted weights fixed. The default
+        Kackar-Harville method adds a first-order adjustment for estimating
+        them. Both hold the effective ridge penalty and rank fixed. Neither
+        corrects shrinkage bias or guarantees nominal interval coverage.
 
         Args:
             method: ``"kh"`` or ``"plugin"``.
@@ -725,12 +720,13 @@ class ALSGLSSystemResults:
         Returns:
             The ``(p_total, p_total)`` covariance.
         """
-        cache = self.__dict__.setdefault("_covariance_cache", {})
+        cache = self._covariance_cache
         if method not in cache:
-            Xs = [eq.X for eq in self.model.equations]
-            cache[method] = _coefficient_covariance(
+            Xs = self._designs
+            cache[method] = coefficient_covariance(
                 Xs, self.F, self.D, self.model.nobs, self.info["lam_B_eff"], method
             )
+            cache[method].setflags(write=False)
         return cache[method]
 
     @property
@@ -832,28 +828,24 @@ class ALSGLSSystemResults:
     ) -> BootstrapResults:
         """Bootstrap the whole fit and return studentised (bootstrap-t) inference.
 
-        Each replicate refits ``F``, ``D`` and ``beta`` on resampled data, which
-        is what captures the part of the sampling variance the plug-in
-        :attr:`cov_params` cannot: that ``Sigma`` is estimated. The
-        calibrated object is the percentile-t interval, not the bootstrap
-        standard error; see :class:`~alsgls.bootstrap.BootstrapResults`.
+        Refit coefficients and covariance at the selected rank. Both parent
+        and replicate t statistics use plug-in standard errors. Inspect
+        the returned convergence flags before interpreting the intervals.
 
         Args:
-            B: Number of replicates. ``999`` makes ``0.05 * (B + 1)`` an integer,
-                which is what a 95% percentile interval wants; ``199`` is enough
-                if only the standard errors are of interest.
+            B: Number of replicates, at least two. Use many for tail quantiles.
             method: ``"parametric"`` draws errors from the fitted
                 ``F F' + diag(D)``; ``"wild"`` multiplies each residual row by
                 a Rademacher sign; ``"residual"`` resamples whole residual rows.
-                The last two make no distributional assumption.
+                All schemes assume independent rows.
             seed: Seed for the replicate stream; the same seed gives the same
                 replicates.
 
         Returns:
             The bootstrap distribution and the inference built on it.
         """
-        Xs, Y = self.model.as_arrays()
-        estimates, tstats = bootstrap_system(
+        Xs, Y = self._designs, self.fittedvalues + self.resids
+        estimates, tstats, converged = bootstrap_system(
             Xs,
             Y,
             B_list=self.B_list,
@@ -867,9 +859,10 @@ class ALSGLSSystemResults:
         )
         return BootstrapResults(
             params=self.params.copy(),
-            se_plugin=self.bse.copy(),
+            se_plugin=np.sqrt(np.diag(self.covariance("plugin"))),
             estimates=estimates,
             tstats=tstats,
+            converged=converged,
             method=method,
             seed=seed,
             df=self._resid_df(),
@@ -894,6 +887,8 @@ class ALSGLSSystemResults:
         lines.append(f"Observations: {self.model.nobs}")
         lines.append(f"Equations: {self.model.keqs}")
         lines.append(f"Factor rank: {self.rank}")
+        lines.append(f"Converged: {self.info['converged']}")
+        lines.append("Standard errors: Kackar-Harville (first order)")
         lines.append(f"Log-Likelihood: {self.loglike:.2f}")
         lines.append("-" * 78)
         header = f"{'Parameter':<40} {'Coef':>10} {'Std Err':>10} {'t':>8} {'P>|t|':>8}"

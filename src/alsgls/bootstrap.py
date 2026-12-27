@@ -1,26 +1,9 @@
-"""Bootstrap inference for the low-rank GLS fit.
+"""Bootstrap-t inference conditional on designs, selected rank and solver settings.
 
-The plug-in variance ``(X' Sigma_hat^-1 X)^-1`` is the variance of a GLS
-estimator whose covariance is *known*. Here ``Sigma_hat`` is estimated from the
-same data, and that costs in two ways that Freedman and Peters (1984, JASA 79,
-97-106, Theorem 1) order as
-
-    var(beta_FGLS)  >  var(beta_GLS)  >  E[reported var].
-
-The right inequality is Jensen: ``(X' Sigma^-1 X)^-1`` is concave in ``Sigma``,
-so plugging in a noisy ``Sigma_hat`` biases the reported variance down even when
-``Sigma_hat`` is unbiased. The left inequality is the extra spread feasible GLS
-has over infeasible GLS. No formula evaluated at any single ``Sigma_hat`` can
-see the left inequality; only refitting ``Sigma`` on resampled data can.
-
-So every replicate here refits everything -- ``F``, ``D`` and ``beta`` -- and
-the object that is calibrated is not the bootstrap standard error but the
-studentised interval: ``t*(b) = (beta(b) - beta_hat) / se(b)`` with ``se(b)``
-the replicate's own plug-in standard error. The plug-in is biased the same way
-in the bootstrap world as in the real one, so the quantiles of ``t*`` absorb the
-bias (Rilstone and Veall 1996; Fiebig and Kim 2000; Horowitz 2019). And
-``se(b)`` is a free byproduct of the replicate's fit, so studentising costs
-nothing.
+Refit coefficients and covariance on every draw. Use the same plug-in
+standard error formula for the observed and simulated estimates. Resampling
+can improve coverage when estimated weights matter, but its accuracy depends
+on the assumed error process and on the quality of the refits.
 """
 
 from __future__ import annotations
@@ -34,7 +17,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from .als import als_gls
-from .ops import XB_from_Blist, compute_XtSigmaInvX, df_rescaled
+from .kackar_harville import coefficient_covariance
+from .ops import XB_from_Blist
 
 __all__ = ["SCHEMES", "BootstrapResults", "bootstrap_system"]
 
@@ -62,6 +46,8 @@ class BootstrapResults:
     seed: int | None
     #: Residual degrees of freedom of the parent fit.
     df: int
+    #: Solver convergence in the same order as estimates.
+    converged: np.ndarray
 
     @property
     def B(self) -> int:
@@ -72,10 +58,7 @@ class BootstrapResults:
     def bse(self) -> np.ndarray:
         """Bootstrap standard errors: the spread of ``beta`` across replicates.
 
-        Better than the plug-in, but still biased down (Freedman and Peters
-        measured 20-30% in their design), because each replicate is generated
-        from a ``Sigma_hat`` that is itself too small. The interval, not this
-        number, is the calibrated object.
+        Intervals use quantiles of the studentized deviations instead.
         """
         return self.estimates.std(axis=0, ddof=1)
 
@@ -131,6 +114,8 @@ class BootstrapResults:
         lines = [
             sep,
             f"     Bootstrap-t inference ({self.method}, B={self.B}, seed={self.seed})",
+            f"Converged refits: {self.converged.sum()} of {self.B}",
+            "The t statistics use plug-in standard errors.",
             sep,
             f"{'Parameter':<12} {'Coef':>10} {'Boot SE':>10} {'t':>8} {'P>|t|':>8} "
             f"{'[' + str(alpha / 2):>10} {str(1 - alpha / 2) + ']':>10}",
@@ -156,8 +141,7 @@ def _check_alpha(alpha: float) -> float:
 
 def _plugin_se(Xs: list[np.ndarray], F: np.ndarray, D: np.ndarray, lam_B_eff: float):
     n = Xs[0].shape[0]
-    Fc, Dc = df_rescaled(F, D, n, [X.shape[1] for X in Xs])
-    cov = np.linalg.inv(compute_XtSigmaInvX(Xs, Fc, Dc, lam_B=lam_B_eff))
+    cov = coefficient_covariance(Xs, F, D, n, lam_B_eff, "plugin")
     return np.sqrt(np.maximum(np.diag(cov), 0.0))
 
 
@@ -220,7 +204,7 @@ def bootstrap_system(
     B: int = 999,
     method: str = "parametric",
     seed: int | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run ``B`` full refits on resampled data and collect the coefficients.
 
     Args:
@@ -241,35 +225,39 @@ def bootstrap_system(
             changing the existing ones.
 
     Returns:
-        ``(estimates, tstats)``, each ``(B, p_total)``.
+        Coefficient and t arrays of shape ``(B, p_total)`` and a length-B
+        boolean array of convergence indicators. All draws are retained.
 
     Raises:
-        ValueError: If ``B`` is not a positive integer or ``method`` is unknown.
+        ValueError: For fewer than two draws, an unknown method or an invalid SE.
     """
-    if not isinstance(B, int) or isinstance(B, bool) or B < 1:
-        raise ValueError(f"B must be a positive integer, got {B!r}")
+    if not isinstance(B, int) or isinstance(B, bool) or B < 2:
+        raise ValueError(f"B must be a positive integer of at least two, got {B!r}")
     if method not in SCHEMES:
         raise ValueError(f"method must be one of {SCHEMES}, got {method!r}")
 
     p_list = [X.shape[1] for X in Xs]
+    if any(p >= len(Y) for p in p_list):
+        raise ValueError("df rescale needs n > p_j in every equation")
     beta_hat = np.concatenate([b.ravel() for b in B_list])
     fitted = XB_from_Blist(Xs, B_list)
     draw = _draw_factory(method, fitted, Y - fitted, F, D, p_list)
 
-    # Warm-start every replicate from the parent's D. The replicate's answer is
-    # near the parent's, so this skips most of the inner alternation: measured
-    # 180 ms -> 3 ms per replicate at n=20, where a cold start crawls.
+    # The parent diagonal supplies a common warm start across draws.
     kwargs = {**als_kwargs, "init_D": D}
 
     estimates = np.empty((B, beta_hat.size))
     tstats = np.empty((B, beta_hat.size))
+    converged = np.empty(B, dtype=bool)
     for b, child in enumerate(np.random.SeedSequence(seed).spawn(B)):
         rng = np.random.default_rng(child)
         Yb = draw(rng)
         Bb, Fb, Db, _, info_b = als_gls(Xs, Yb, k=k, **kwargs)
+        converged[b] = info_b["converged"]
         beta_b = np.concatenate([bb.ravel() for bb in Bb])
         se_b = _plugin_se(Xs, Fb, Db, info_b["lam_B_eff"])
         estimates[b] = beta_b
-        with np.errstate(divide="ignore", invalid="ignore"):
-            tstats[b] = np.where(se_b > 0, (beta_b - beta_hat) / se_b, 0.0)
-    return estimates, tstats
+        if not np.all(np.isfinite(se_b) & (se_b > 0)):
+            raise ValueError(f"Undefined bootstrap standard error in replicate {b}")
+        tstats[b] = (beta_b - beta_hat) / se_b
+    return estimates, tstats, converged

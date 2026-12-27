@@ -126,3 +126,32 @@ class TestALSGLSRankSelection:
         est.fit(Xs, Y)
         score = est.score(Xs_te, Y_te)
         assert np.isfinite(score)
+
+
+def test_capped_solver_cannot_win_rank_selection():
+    x, y, *_ = _small_sur_data()
+    options = {"sweeps": 1, "cg_maxit": 1}
+    for selector in (select_rank_bic, select_rank_cv):
+        with pytest.raises(RuntimeError, match="no valid fits"):
+            selector(x, y, k_candidates=[1], **options)
+    model = ALSGLS(rank=1, max_sweeps=1, cg_maxit=1).fit(x, y)
+    assert not model.info_["converged"]
+    assert not model.info_["cg"]["converged"]
+    draws = model.bootstrap(B=3, seed=10)
+    assert not draws.converged.any()
+    assert "Converged refits: 0 of 3" in draws.summary()
+
+
+def test_failed_rank_and_uneven_folds():
+    x, y, *_ = _small_sur_data()
+    rank, (valid, invalid) = select_rank_cv(
+        x, y, k_candidates=[1, 0], n_folds=3, random_state=88
+    )
+    assert rank == 1
+    assert invalid["cv_std"] is None
+    assert len(invalid["errors"]) == 3
+    assert not invalid["converged"]
+    scores = np.array(valid["fold_nlls"])
+    expanded = np.repeat(scores, [34, 33, 33])
+    assert valid["cv_nll"] == pytest.approx(expanded.mean())
+    assert valid["cv_std"] == pytest.approx(expanded.std())

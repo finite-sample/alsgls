@@ -8,6 +8,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from ._validation import _validate_convergence_params, _validate_gls_inputs
+from .lsqr_gls import make_block_design_ops
 from .metrics import nll_per_row
 from .ops import (
     XB_from_Blist,
@@ -39,8 +40,9 @@ def _lawley_F(R: np.ndarray, D: np.ndarray, k: int) -> np.ndarray:
     Those eigenvectors are the top ``k`` right singular vectors of
     ``R D^{-1/2} / sqrt(N)`` and the eigenvalues its squared singular values, so
     the step is taken from the ``(N, K)`` residual matrix and no ``K x K``
-    matrix is formed. This is the route ``sklearn.decomposition.FactorAnalysis``
-    and R's ``factanal`` both take.
+    covariance matrix is formed. This matches scikit-learn's LAPACK
+    factor-analysis solver. R's ``factanal`` instead takes eigenvectors of
+    the scaled correlation matrix.
 
     Args:
         R: Residual matrix, ``(N, K)``.
@@ -52,7 +54,8 @@ def _lawley_F(R: np.ndarray, D: np.ndarray, k: int) -> np.ndarray:
     """
     N, K = R.shape
     root_D = np.sqrt(D)
-    Z = (R / root_D[None, :]) / np.sqrt(N)
+    Z = R / root_D[None, :]
+    Z /= np.sqrt(N)
     _, s, Vt = np.linalg.svd(Z, full_matrices=False)
     m = min(k, s.size)
     F = np.zeros((K, k))
@@ -70,7 +73,7 @@ def _sigma_step(
     *,
     max_iter: int = _SIGMA_MAX_ITER,
     tol: float = _SIGMA_TOL,
-) -> tuple[np.ndarray, np.ndarray, float, int]:
+) -> tuple[np.ndarray, np.ndarray, float, dict[str, Any]]:
     """Fit ``Sigma = F F^T + diag(D)`` to residuals ``R`` by maximum likelihood.
 
     ``F`` has a closed form at fixed ``D`` (:func:`_lawley_F`), so the problem
@@ -99,8 +102,7 @@ def _sigma_step(
         tol: Relative decrease of the objective below which it stops.
 
     Returns:
-        ``(F, D, nll, iters)``: the fit, its negative log-likelihood per row,
-        and the number of optimizer iterations.
+        The loadings, variances, loss per row and optimizer diagnostics.
     """
     N, K = R.shape
     diag_S = np.sum(R**2, axis=0) / N
@@ -115,7 +117,7 @@ def _sigma_step(
     # stopping point is a different local optimum.
     sd = np.sqrt(np.maximum(diag_S, d_floor_eff))
     Rs = R / sd[None, :]
-    floor_s = d_floor_eff / float(np.min(sd) ** 2)
+    floor_s = d_floor_eff / sd**2
     log_lo = np.log(floor_s)
     # A unique variance cannot exceed the equation's total variance (1 after
     # standardizing); the tiny slack keeps the closed form off an exact
@@ -141,12 +143,29 @@ def _sigma_step(
         z0,
         jac=True,
         method="L-BFGS-B",
-        bounds=list(zip(np.full(K, log_lo), log_hi, strict=True)),
-        options={"maxiter": max_iter, "ftol": tol, "gtol": 1e-10},
+        bounds=list(zip(log_lo, log_hi, strict=True)),
+        # Near a quadratic minimum the gradient scales with the square
+        # root of the objective gap. A tighter test can exhaust the line
+        # search on an unchanged warm start.
+        options={"maxiter": max_iter, "ftol": tol, "gtol": np.sqrt(tol)},
     )
+    # A warm start can be stationary to numerical precision while the line
+    # search cannot resolve another decrease. Check the box constraints too.
+    projected = res.x - np.clip(res.x - res.jac, log_lo, log_hi)
+    grad_norm = float(np.max(np.abs(projected)))
     D_out = np.exp(res.x) * sd**2
     F_out = _lawley_F(R, D_out, k)
-    return F_out, D_out, float(nll_per_row(R, F_out, D_out)), int(res.nit)
+    return (
+        F_out,
+        D_out,
+        float(nll_per_row(R, F_out, D_out)),
+        {
+            "iterations": int(res.nit),
+            "success": bool(res.success),
+            "projected_gradient": grad_norm,
+            "message": str(res.message),
+        },
+    )
 
 
 def als_gls(
@@ -154,7 +173,7 @@ def als_gls(
     Y: np.ndarray,
     k: int,
     lam_B: float = 1e-3,
-    sweeps: int = 8,
+    sweeps: int = 100,
     d_floor: float = 1e-8,
     cg_maxit: int = 800,
     cg_tol: float = 3e-7,
@@ -164,10 +183,9 @@ def als_gls(
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, float, dict[str, Any]]:
     """Alternating GLS with a low-rank-plus-diagonal covariance.
 
-    Alternates two exact steps until the likelihood stops falling: ``beta`` by
-    matrix-free conjugate gradients at the current ``Sigma``, then ``Sigma`` by
-    the closed-form factor-analysis update in :func:`_sigma_step`. Woodbury is
-    used throughout and no ``K x K`` matrix is formed.
+    Alternates a matrix-free conjugate-gradient solve for the coefficients
+    with numerical optimization of the profile likelihood for the diagonal
+    variances. The loadings have a closed form at fixed diagonal variances.
 
     Args:
         Xs: One design matrix per equation, each ``(N, p_j)``. The equations may
@@ -191,7 +209,7 @@ def als_gls(
             ``Y`` is small enough.
         cg_maxit: Iteration cap for the conjugate-gradient solve in the beta step.
         cg_tol: Relative residual tolerance for that solve.
-        rel_tol: Relative decrease in the negative log-likelihood below which the
+        rel_tol: Relative decrease in the normalized penalized loss below which the
             sweeps stop early.
         init_D: Starting diagonal variances for the first Sigma step, length
             ``K``. Defaults to the residual variances of the initial fit. A
@@ -201,12 +219,12 @@ def als_gls(
             the Sigma step recomputes ``F`` from ``D`` in closed form.
 
     Returns:
-        B_list, F, D, mem_MB_est, info: ``info`` includes ``p_list``, ``cg``
-        (the final beta solve), ``nll_trace`` (per sweep, non-increasing, and
-        equal to ``nll_per_row`` at the returned parameters), ``nll_beta_trace``
-        (post-beta, per sweep), ``sigma_iters`` (inner alternation counts), and
-        ``var_ref``/``lam_B_eff`` (the variance scale the relative penalties were
-        resolved against, and the resulting absolute ridge).
+        Coefficients, loadings, diagonal variances, storage in MB for F and D
+        and diagnostics. ``objective_trace`` includes the coefficient penalty.
+        ``nll_trace`` and ``nll_beta_trace`` are unpenalized losses per row.
+        ``cg`` describes the final coefficient solve. ``sigma_steps`` records
+        the optimizer status at each covariance step. ``converged`` requires
+        the outer stopping criterion and successful final solves.
 
     Raises:
         ValueError: If an argument is outside its domain, if ``Xs`` or ``Y``
@@ -221,12 +239,6 @@ def als_gls(
     _validate_convergence_params(
         sweeps=sweeps, rel_tol=rel_tol, cg_maxit=cg_maxit, cg_tol=cg_tol
     )
-    # d_floor <= 0 is not a weaker floor, it is a broken one: D can then reach
-    # zero or go negative, while woodbury_chol and nll_per_row clip D at 1e-12
-    # internally. The returned (F, D) would describe a different -- and not
-    # positive definite -- Sigma from the one every reported number was computed
-    # under, and Sigma_jj = ||F_j||^2 + D_j could come out negative in
-    # compute_prediction_variance.
     if (
         not isinstance(d_floor, (int, float))
         or isinstance(d_floor, bool)
@@ -256,6 +268,8 @@ def als_gls(
         var_ref = 1.0
     d_floor_eff = d_floor * var_ref
     lam_B_eff = lam_B / var_ref
+    if d_floor_eff <= 0 or not np.isfinite(d_floor_eff + lam_B_eff):
+        raise ValueError("Variance scale out of range. Rescale your responses.")
 
     # Per-equation ridge/OLS for B.
     #
@@ -303,140 +317,111 @@ def als_gls(
         if not np.isfinite(D0).all() or (D0 <= 0).any():
             raise ValueError("init_D must be finite and strictly positive")
         D0 = np.maximum(D0, d_floor_eff)
-    F, D, nll_prev, n_inner = _sigma_step(R, D0, k, d_floor_eff)
-    nll_trace = [nll_prev]
-    nll_beta_trace: list[float] = []
-    sigma_iters: list[int] = [n_inner]
+    F, D, loss, initial_step = _sigma_step(R, D0, k, d_floor_eff)
+    initial_step["accepted"] = True
+    sigma_steps = [initial_step]
 
-    # ----------------------------
-    # Main loop
-    # ----------------------------
+    def objective(loss, coefficients):
+        return loss + lam_B_eff * sum(float(np.sum(b**2)) for b in coefficients) / (
+            2 * N
+        )
+
+    nll_trace = [loss]
+    objective_trace = [objective(loss, B)]
+    nll_beta_trace: list[float] = []
+    reached_tolerance = False
     cg_info = None
 
-    for _ in range(sweeps):
-        # Cache Woodbury pieces once per sweep
+    X_dot, X_Tdot = make_block_design_ops(Xs)
+    # Only the covariance weights change across sweeps.
+    norms = np.concatenate([np.sum(X * X, axis=0) for X in Xs])
+
+    def solve_beta(F, D, initial):
         Dinv, C_chol = woodbury_chol(F, D)
+        weights = np.repeat(siginv_diag(F, Dinv, C_chol), p_list)
+        diagonal = np.maximum(weights * norms + lam_B_eff, np.finfo(float).tiny)
 
-        # diag(Σ^{-1}) for preconditioning: Σ^{-1} = D^{-1} - D^{-1}F C^{-1} F^T D^{-1}
-        diag_sinv = siginv_diag(F, Dinv, C_chol)  # (K,)
-        block_diags = [diag_sinv[j] * np.sum(X * X, axis=0) for j, X in enumerate(Xs)]
-        Mpre_diag = np.concatenate(block_diags, axis=0) + lam_B_eff
-
-        # Per-sweep quantities are bound as defaults so each closure captures
-        # this sweep's values rather than the loop variables (B023).
-        def M_pre(v, Mpre_diag=Mpre_diag):
-            return v / np.maximum(Mpre_diag, 1e-8)
-
-        # Matrix-free normal operator H(B) = X^T Σ^{-1} X · b + lam_B b
-        def A_mv(bvec, F=F, D=D, Dinv=Dinv, C_chol=C_chol):
-            B_dir = unstack_B_vec(bvec, p_list)
-            M = XB_from_Blist(Xs, B_dir)  # N x K
-            S = apply_siginv_to_matrix(M, F, D, Dinv=Dinv, C_chol=C_chol)  # N x K
-            out_blocks = [Xs[j].T @ S[:, [j]] for j in range(K)]
-            out = np.concatenate(out_blocks, axis=0).ravel()
-            return out + lam_B_eff * bvec
-
-        # --- β-step via CG (keep a copy to allow revert if NLL worsens)
-        B_prev = [b.copy() for b in B]
-
-        S_y = apply_siginv_to_matrix(Y, F, D, Dinv=Dinv, C_chol=C_chol)
-        rhs_blocks = [Xs[j].T @ S_y[:, [j]] for j in range(K)]
-        b = np.concatenate(rhs_blocks, axis=0).ravel()
-        bvec0 = stack_B_list(B)
-        bvec, cg_info = cg_solve(
-            A_mv, b, x0=bvec0, maxit=cg_maxit, tol=cg_tol, M_pre=M_pre
-        )
-        B = unstack_B_vec(bvec, p_list)
-
-        R = Y - XB_from_Blist(Xs, B)
-        base_nll = float(nll_per_row(R, F, D))
-        nll_beta_trace.append(base_nll)
-
-        # If β worsened NLL, revert to previous B (ensures non-increase vs prior Σ)
-        if base_nll > nll_prev + 1e-12:
-            B = B_prev
-            R = Y - XB_from_Blist(Xs, B)
-
-        # --- Σ-step: exact, warm-started from the current D
-        F_try, D_try, nll_try, n_inner = _sigma_step(R, D, k, d_floor_eff)
-        if nll_try <= nll_prev + 1e-12:
-            F, D = F_try, D_try
-            nll_curr = nll_try
-        else:
-            # _sigma_step already returns its own best, so this can only fire
-            # when the beta step moved the residuals somewhere the alternation
-            # cannot improve on. Keeping the incumbent keeps the trace monotone.
-            nll_curr = float(nll_per_row(R, F, D))
-        sigma_iters.append(n_inner)
-
-        nll_trace.append(nll_curr)
-
-        rel_impr = (nll_prev - nll_curr) / max(1.0, abs(nll_prev))
-        nll_prev = nll_curr
-        if rel_impr < rel_tol:
-            break
-
-    # Final beta refresh at the final Sigma.
-    #
-    # The sweep order is beta-then-Sigma, so on exit beta is the GLS solution at
-    # the Sigma of the *previous* sweep, not the Sigma being returned. Callers
-    # are entitled to assume the two agree: compute_XtSigmaInvX gives
-    # (X' Sigma^-1 X)^-1 as the variance of beta, which is the right variance
-    # only when beta is the GLS estimator at that Sigma. One more CG solve at
-    # the final (F, D) makes the returned pair mutually consistent. Minimizing
-    # over beta at fixed Sigma cannot raise the NLL, and the same revert guard
-    # as in the sweep keeps the trace non-increasing if CG lands short.
-    if sweeps > 0:
-        Dinv, C_chol = woodbury_chol(F, D)
-        diag_sinv = siginv_diag(F, Dinv, C_chol)
-        Mpre_diag = (
-            np.concatenate(
-                [diag_sinv[j] * np.sum(X * X, axis=0) for j, X in enumerate(Xs)],
-                axis=0,
-            )
-            + lam_B_eff
-        )
-
-        def M_pre_final(v, Mpre_diag=Mpre_diag):
-            return v / np.maximum(Mpre_diag, 1e-8)
-
-        def A_mv_final(bvec, F=F, D=D, Dinv=Dinv, C_chol=C_chol):
-            M = XB_from_Blist(Xs, unstack_B_vec(bvec, p_list))
+        def weighted_projection(M):
             S = apply_siginv_to_matrix(M, F, D, Dinv=Dinv, C_chol=C_chol)
-            out = np.concatenate(
-                [Xs[j].T @ S[:, [j]] for j in range(K)], axis=0
-            ).ravel()
-            return out + lam_B_eff * bvec
+            return X_Tdot(S)
 
-        S_y = apply_siginv_to_matrix(Y, F, D, Dinv=Dinv, C_chol=C_chol)
-        rhs = np.concatenate([Xs[j].T @ S_y[:, [j]] for j in range(K)], axis=0).ravel()
-        bvec, cg_info = cg_solve(
-            A_mv_final,
+        def A_mv(bvec):
+            return weighted_projection(X_dot(bvec)) + lam_B_eff * bvec
+
+        rhs = weighted_projection(Y)
+        bvec, info = cg_solve(
+            A_mv,
             rhs,
-            x0=stack_B_list(B),
+            x0=stack_B_list(initial),
             maxit=cg_maxit,
             tol=cg_tol,
-            M_pre=M_pre_final,
+            M_pre=lambda v: v / diagonal,
         )
-        B_ref = unstack_B_vec(bvec, p_list)
-        nll_ref = float(nll_per_row(Y - XB_from_Blist(Xs, B_ref), F, D))
-        if nll_ref <= nll_trace[-1] + 1e-12:
-            B = B_ref
-            nll_trace[-1] = nll_ref
+        # Compare the same objective the normal equations minimize. Use the
+        # quadratic difference to avoid subtracting two large log determinants.
+        previous = stack_B_list(initial)
+        delta = bvec - previous
+        change = float(delta @ (A_mv(bvec + previous) - 2 * rhs))
+        info["accepted"] = change <= 0
+        if change > 0:
+            bvec = previous
+            info["residual"] = float(np.linalg.norm(rhs - A_mv(bvec)))
+            info["converged"] = bool(info["residual"] <= cg_tol * np.linalg.norm(rhs))
+        return unstack_B_vec(bvec, p_list), info
 
-    # Memory estimate: F (Kxk) + D (K) + U (Nxk) doubles
-    mem_mb_est = (K * F.shape[1] + K + N * F.shape[1]) * 8 / 1e6
+    for sweep in range(sweeps):
+        B, beta_step = solve_beta(F, D, B)
+        updated = Y - XB_from_Blist(Xs, B)
+        unchanged = beta_step["iterations"] == 0 and np.array_equal(updated, R)
+        R = updated
+        loss = float(nll_per_row(R, F, D))
+        nll_beta_trace.append(loss)
+        last = sigma_steps[-1]
+        if unchanged and last["success"] and last["accepted"]:
+            # No coefficients moved, so this is the same optimization problem.
+            step = {**last, "iterations": 0, "message": "Unchanged residuals"}
+        else:
+            F_try, D_try, candidate, step = _sigma_step(R, D, k, d_floor_eff)
+            step["accepted"] = candidate <= loss
+            if step["accepted"]:
+                F, D, loss = F_try, D_try, candidate
+        sigma_steps.append(step)
+        nll_trace.append(loss)
+        previous = objective_trace[-1]
+        current = objective(loss, B)
+        objective_trace.append(current)
+        # A change of response units adds K log(scale) to the reported NLL.
+        scale = max(1.0, abs(previous - 0.5 * K * np.log(var_ref)))
+        small_step = (
+            previous - current <= rel_tol * scale
+            and beta_step["converged"]
+            and step["success"]
+        )
+        if small_step or sweep + 1 == sweeps:
+            # The covariance changed since the last coefficient update.
+            # Keep iterating if solving at the new weights changes the
+            # objective by more than the outer stopping tolerance.
+            B, cg_info = solve_beta(F, D, B)
+            nll_trace[-1] = float(nll_per_row(Y - XB_from_Blist(Xs, B), F, D))
+            objective_trace[-1] = objective(nll_trace[-1], B)
+            if (
+                small_step
+                and previous - objective_trace[-1] <= rel_tol * scale
+                and cg_info["converged"]
+            ):
+                reached_tolerance = True
+                break
 
     info = {
         "p_list": p_list,
         "cg": cg_info,
+        "converged": reached_tolerance,
+        "objective_trace": objective_trace,
         "nll_trace": nll_trace,
         "nll_beta_trace": nll_beta_trace,
-        "sigma_iters": sigma_iters,
-        # The variance scale d_floor and lam_B are expressed relative to.
-        # compute_XtSigmaInvX needs it to charge the same effective penalty the
-        # fit used, or the reported variance would not match the estimator.
+        "sigma_iters": [s["iterations"] for s in sigma_steps],
+        "sigma_steps": sigma_steps,
         "var_ref": var_ref,
         "lam_B_eff": lam_B_eff,
     }
-    return B, F, D, mem_mb_est, info
+    return B, F, D, (F.nbytes + D.nbytes) / 1e6, info
