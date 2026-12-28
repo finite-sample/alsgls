@@ -1,11 +1,13 @@
 """The source header precedes the entire table, including pre-1990 rows."""
 
-from importlib import import_module
+from pathlib import Path
+from runpy import run_path
 
 import pytest
 
 pytest.importorskip("pandas")
-_monthly_table = import_module("examples.real_data_fama_french")._monthly_table
+_example = Path(__file__).resolve().parents[1] / "examples" / "real_data_fama_french.py"
+_monthly_table = run_path(str(_example))["_monthly_table"]
 
 
 def test_industry_names_sentinels_and_first_panel():
