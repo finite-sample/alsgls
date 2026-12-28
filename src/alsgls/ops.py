@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from scipy.sparse.linalg import LinearOperator, cg
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -17,7 +18,9 @@ def woodbury_chol(F: np.ndarray, D: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     C^{-1} explicitly.
     """
     D = np.asarray(D)
-    Dinv = 1.0 / np.clip(D, 1e-12, None)
+    if D.shape != (F.shape[0],) or not np.all(np.isfinite(D) & (D > 0)):
+        raise ValueError("D must contain one positive finite variance per equation")
+    Dinv = 1.0 / D
     FtDinv = F.T * Dinv  # k x K
     M = FtDinv @ F  # k x k
     C = np.eye(F.shape[1]) + M
@@ -35,10 +38,10 @@ def _right_solve_with_C(T: np.ndarray, C_chol: np.ndarray) -> np.ndarray:
     Returns:
         X
     """
-    # Solve C X = T using two triangular solves with the Cholesky factor
-    # NumPy's solve works fine for triangular systems as well.
-    Y = np.linalg.solve(C_chol, T)  # C_chol Y = T
-    return np.linalg.solve(C_chol.T, Y)  # C_chol^T X = Y
+    # Keep the original solve order. Switching to cho_solve changed
+    # stopping points for nearly flat covariance likelihoods.
+    Y = np.linalg.solve(C_chol, T)
+    return np.linalg.solve(C_chol.T, Y)
 
 
 def apply_siginv_to_matrix(
@@ -66,7 +69,7 @@ def apply_siginv_to_matrix(
         np.ndarray: M @ Σ^{-1}
     """
     if Dinv is None:
-        Dinv = 1.0 / np.clip(np.asarray(D), 1e-12, None)
+        Dinv = 1.0 / np.asarray(D)
 
     MDinv = M * Dinv[None, :]
     T1 = MDinv @ F  # (N x k)
@@ -121,55 +124,45 @@ def cg_solve(
 
     Raises:
         ValueError: If the operator or the preconditioner turns out not to be
-            positive definite, which conjugate gradients requires.
+            positive definite, or the final residual is nonfinite.
     """
-    x = np.zeros_like(b) if x0 is None else x0.copy()
-    r = b - operator_mv(x)
-    z = M_pre(r) if M_pre is not None else r
-    p = z.copy()
-    rz_old = float(r @ z)
+    shape = (b.size, b.size)
     iterations = 0
 
-    for _ in range(maxit):
+    # SciPy assumes positive definiteness. Check the products while they
+    # are available so an invalid direction cannot silently spoil the fit.
+    def matvec(v):
+        Av = operator_mv(v)
+        if v @ Av <= 0 and v.any():
+            raise ValueError("Operator is not positive definite: p^T A p ≤ 0.")
+        return Av
+
+    def precondition(r):
+        z = M_pre(r) if M_pre is not None else r
+        if r @ z <= 0:
+            raise ValueError("Preconditioner is not positive definite: r^T z ≤ 0.")
+        return z
+
+    def count_step(_x):
+        nonlocal iterations
         iterations += 1
 
-        Ap = operator_mv(p)
-        pAp = float(p @ Ap)
-        if pAp <= 0:
-            raise ValueError(
-                "Operator is not positive definite: p^T A p ≤ 0. "
-                "This may indicate numerical issues or incorrectly specified problem. "
-                "Try increasing regularization (lam_F, lam_B) or check "
-                "input data for singularities."
-            )
+    def linear_operator(f):
+        # The factory accepts matvec, unlike the base class constructor.
+        return LinearOperator(shape, f, dtype=float)  # pyright: ignore[reportCallIssue]
 
-        alpha = rz_old / pAp
-        x += alpha * p
-        r -= alpha * Ap
-
-        res_norm = np.linalg.norm(r)
-        if res_norm <= tol * (np.linalg.norm(b) + 1e-30):
-            break
-
-        z = M_pre(r) if M_pre is not None else r
-        rz_new = float(r @ z)
-        # Guard the quantity actually divided by, and report the one that is
-        # wrong. The check used to test rz_old while the message quoted r^T z,
-        # so a non-positive rz_new was only caught one iteration later, after
-        # it had already been used as a numerator.
-        if rz_new <= 0 or rz_old <= 0:
-            raise ValueError(
-                f"Preconditioner is not positive definite: r^T z = {rz_new:.3e} "
-                f"(previous {rz_old:.3e}), and conjugate gradients requires it "
-                "to be positive. Try disabling preconditioning (M_pre=None) or "
-                "using simpler preconditioning."
-            )
-        beta = rz_new / rz_old
-        p = z + beta * p
-        rz_old = rz_new
-
-    info = {"iterations": iterations, "residual": float(np.linalg.norm(r))}
-    return x, info
+    A = linear_operator(matvec)
+    M = linear_operator(precondition) if M_pre is not None else None
+    x, status = cg(A, b, x0=x0, rtol=tol, maxiter=maxit, M=M, callback=count_step)
+    residual = np.linalg.norm(b - operator_mv(x))
+    if not np.isfinite(residual):
+        raise ValueError("Conjugate gradient produced a nonfinite residual.")
+    return x, {
+        "iterations": iterations,
+        "residual": float(residual),
+        "status": int(status),
+        "converged": bool(residual <= tol * np.linalg.norm(b)),
+    }
 
 
 def siginv_diag(F: np.ndarray, Dinv: np.ndarray, C_chol: np.ndarray) -> np.ndarray:
@@ -250,10 +243,10 @@ class GramBlocks:
         self.eq_of_row = np.repeat(np.arange(len(Xs)), self.p_list)
         self.template = np.zeros((offsets[-1], offsets[-1]))
         for j, X_j in enumerate(Xs):
+            rows = slice(offsets[j], offsets[j + 1])
             for m, X_m in enumerate(Xs):
-                self.template[
-                    offsets[j] : offsets[j + 1], offsets[m] : offsets[m + 1]
-                ] = X_j.T @ X_m
+                cols = slice(offsets[m], offsets[m + 1])
+                self.template[rows, cols] = X_j.T @ X_m
 
 
 def gram_blocks(Xs: Sequence[np.ndarray]) -> GramBlocks:
@@ -292,8 +285,8 @@ def df_rescaled(
     """Rescale a fitted low-rank covariance for the residual degrees of freedom.
 
     ``Sigma_hat`` is estimated from residuals of a fitted model, so its entries
-    are biased toward zero by the fitting; the correction every SUR package
-    applies is ``Sigma_ij * n / sqrt((n - p_i)(n - p_j))`` (linearmodels
+    are biased toward zero by the fitting; a common degrees-of-freedom
+    adjustment is ``Sigma_ij * n / sqrt((n - p_i)(n - p_j))`` (linearmodels
     ``debiased=True``, R systemfit ``methodResidCov="geomean"``, Stata
     ``sureg, dfk``). That elementwise scaling is ``diag(sqrt(c)) Sigma
     diag(sqrt(c))`` with ``c_i = n / (n - p_i)``, and since
@@ -304,9 +297,8 @@ def df_rescaled(
     it preserves the low-rank-plus-diagonal structure exactly. Scale row ``i``
     of ``F`` by ``sqrt(c_i)`` and ``D_i`` by ``c_i``.
 
-    This corrects the bias in ``Sigma_hat`` itself. It does nothing about the
-    variance of ``Sigma_hat``, which is the larger part of the finite-sample
-    shortfall in the plug-in standard errors; see ``BootstrapResults``.
+    This adjustment is approximate for fitted weights and ridge. It does
+    not capture the uncertainty from estimating the weights.
 
     Args:
         F: Factor loadings, ``(K, k)``.

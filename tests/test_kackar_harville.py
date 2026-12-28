@@ -207,6 +207,4 @@ def test_phi_plus_lambda_at_the_truth_matches_the_fgls_spread() -> None:
     ratio = (np.sqrt(np.diag(Phi + Lam))[tracked] / sd).mean()
     assert 0.95 < ratio < 1.02, f"Phi + Lambda at the truth: se ratio {ratio:.3f}"
     plugin = (np.sqrt(np.diag(Phi))[tracked] / sd).mean()
-    assert plugin < ratio - 0.02, (
-        f"Lambda should lift the plug-in: {plugin:.3f} -> {ratio:.3f}"
-    )
+    assert plugin < ratio - 0.02, f"SE ratio {plugin:.3f} to {ratio:.3f}"

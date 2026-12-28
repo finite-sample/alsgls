@@ -1,50 +1,13 @@
-"""Kackar-Harville correction to the coefficient covariance.
+"""First-order adjustment for estimating the equation covariance.
 
-The plug-in ``Phi = (X' Sigma^-1 X)^-1`` is the variance of a GLS estimator
-whose covariance is known. When ``Sigma = Sigma(theta)`` is estimated from the
-same data, Kackar and Harville (1984, JASA 79, 853-862) show the variance of
-the feasible estimator is, to first order,
+With weights and ridge held fixed, let A map the stacked responses to the
+coefficients. The plug-in variance is A C A' for estimated noise C. The
+Kackar-Harville term adds the variance from changing A on centered errors,
+using the expected Gaussian information for the covariance parameters.
 
-    Var(beta_hat) ~ Phi + Lambda,
-    Lambda = sum_ij W_ij * Phi (Q_ij - P_i Phi P_j) Phi,
-
-with ``W = Cov(theta_hat)``, ``P_i = -X' V^-1 (dV/dtheta_i) V^-1 X`` and
-``Q_ij = X' V^-1 (dV/dtheta_i) V^-1 (dV/dtheta_j) V^-1 X``. Here
-``V = Sigma (x) I_n`` and ``Sigma = F F' + diag(D)``, so every one of those is
-``X' (M (x) I) X`` for a ``K x K`` matrix ``M`` -- the block assembly the GLS
-normal matrix already uses.
-
-What this is and is not. Evaluated at the true ``(F, D)`` on the test suite's
-Monte Carlo fixture, ``Phi + Lambda`` reproduces the actual spread of the
-feasible estimator to 0.98 (with ``W`` from the expected information) and
-0.995 (with the true ``W``): the correction is right. Evaluated at the
-estimated ``(F_hat, D_hat)`` it lands at 0.89 at ``n = 20`` against 0.85 for
-the df-rescaled plug-in, because ``Phi_hat`` itself is biased low by Jensen's
-inequality on a noisy ``Sigma_hat``, and that bias is not what ``Lambda``
-corrects. Kenward and Roger's (1997) second-order expansion is meant to
-correct it and does not here: it predicts the bias with the wrong sign at
-this nuisance-parameter ratio and made the estimate worse (0.77). That is the
-documented failure mode -- Kenward and Roger (2009, CSDA 53) report the 1997
-formula "does not perform as well" for covariance structures nonlinear in
-their parameters, and the ``mmrm`` package notes the adjusted estimate is not
-invariant to reparameterizing ``theta``. So this module implements the
-first-order term only, which is what SAS ships as ``DDFM=KR(FIRSTORDER)`` and
-applies to its factor-analytic ``TYPE=FA0()`` structure. The calibrated object
-at small ``n`` remains the bootstrap.
-
-The information is the ML expected information. Kenward and Roger derive for
-REML, whose information carries two extra O(1) terms against this one's O(n);
-the fit here is ML, so the ML information is the consistent choice.
-
-Rotation. ``F -> F Q`` leaves ``Sigma`` fixed for orthogonal ``Q``, so the
-information for ``theta`` is singular in ``k(k-1)/2`` directions. Along them
-``dSigma/dtheta`` vanishes, so ``P`` and ``Q`` vanish and ``Lambda`` does not
-depend on how ``W`` is completed there: two generalized inverses differ by a
-term supported on the null space, which the vanishing derivatives annihilate.
-``W`` is taken as the pseudo-inverse of rank ``r - k(k-1)/2``, and the tests
-check ``Lambda`` is invariant to rotating ``F_hat`` to machine precision. (The
-same argument does not cover the second-derivative term, which is one more
-reason it is not used.)
+The correction is local. It omits shrinkage bias, rank selection, changes
+in the effective penalty and higher-order effects. Small samples, near-zero
+variances and redundant factors can make the approximation unreliable.
 """
 
 from __future__ import annotations
@@ -53,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .ops import GramBlocks, assemble_blocks, gram_blocks
+from .ops import GramBlocks, assemble_blocks, df_rescaled, gram_blocks
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -135,7 +98,9 @@ def _pinv_rank(info: np.ndarray, rank: int) -> tuple[np.ndarray, np.ndarray]:
     """
     vals, vecs = np.linalg.eigh(info)
     order = np.argsort(vals)[::-1][:rank]
-    return 1.0 / vals[order], vecs[:, order]
+    # At a boundary the fitted rank can be lower than the requested rank.
+    keep = order[vals[order] > np.finfo(float).eps * info.shape[0] * vals[-1]]
+    return 1.0 / vals[keep], vecs[:, keep]
 
 
 def lambda_from_derivatives(
@@ -146,10 +111,11 @@ def lambda_from_derivatives(
     rank: int | None = None,
     lam_B: float = 0.0,
     gram: GramBlocks | None = None,
+    noise: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(Phi, Lambda)`` for any covariance parameterization given its derivatives.
 
-    Uses the structure that keeps this affordable at large ``K``. With
+    For unpenalized GLS with matching weights and noise, write
     ``W = sum_s w_s v_s v_s'`` and ``Delta_s = sum_i v_si dSigma_i``,
 
         sum_ij W_ij Q_ij        = X'(Sigma^-1 T Sigma^-1 (x) I) X,
@@ -168,6 +134,7 @@ def lambda_from_derivatives(
             construction. Defaults to full rank.
         lam_B: Ridge added to the GLS normal matrix, as the fit used it.
         gram: Output of :func:`alsgls.ops.gram_blocks`, if already computed.
+        noise: Equation noise covariance for sampling variation. Defaults to Sigma.
 
     Returns:
         ``Phi`` and ``Lambda``, both ``(p_total, p_total)``.
@@ -178,12 +145,22 @@ def lambda_from_derivatives(
 
     Sinv = np.linalg.inv(Sigma)
     normal = assemble_blocks(Sinv, gram)
-    if lam_B > 0:
-        normal = normal + lam_B * np.eye(normal.shape[0])
-    Phi = np.linalg.inv(normal)
+    H = np.linalg.inv(normal + lam_B * np.eye(normal.shape[0]))
+    noise_weight = Sinv if noise is None else Sinv @ noise @ Sinv
+    middle = normal if noise is None else assemble_blocks(noise_weight, gram)
+    Phi = H if noise is None and lam_B == 0 else H @ middle @ H.T
+    if not len(dS):
+        return Phi, np.zeros_like(Phi)
 
     info = covariance_information(Sigma, dS, n)
-    w, V = _pinv_rank(info, dS.shape[0] if rank is None else rank)
+    # Loadings have response units and diagonal variances have squared
+    # units. Normalize before deciding which directions are numerically zero.
+    scales = np.sqrt(np.maximum(np.diag(info), 0.0))
+    scales[scales == 0] = 1.0
+    w, V = _pinv_rank(
+        info / np.outer(scales, scales), dS.shape[0] if rank is None else rank
+    )
+    V = V / scales[:, None]
 
     r, K, _ = dS.shape
     kept = w.size
@@ -191,19 +168,70 @@ def lambda_from_derivatives(
     # Delta_s = sum_i V[i, s] dSigma_i, one K x K matrix per kept eigenvector.
     Delta = (V.T @ dS.reshape(r, K * K)).reshape(kept, K, K)
 
-    # Term 1 through a single K x K matrix: T = sum_s w_s Delta_s Sigma^-1 Delta_s,
-    # as one (K, kept*K) @ (kept*K, K) product.
-    B = (w[:, None, None] * Delta) @ Sinv
+    # For A = H X' W, the sensitivity of the fitted linear map is
+    # dA = -H X' W dSigma W (I - X A). Expand dA noise dA' in blocks
+    # to avoid materializing the stacked design or the residual maker.
+    B = (w[:, None, None] * Delta) @ noise_weight
     T = B.transpose(1, 0, 2).reshape(K, kept * K) @ Delta.reshape(kept * K, K)
-    term1 = assemble_blocks(Sinv @ T @ Sinv, gram)
+    correction = assemble_blocks(Sinv @ T @ Sinv, gram)
+    for weight, change in zip(w, Delta, strict=True):
+        P = assemble_blocks(Sinv @ change @ Sinv, gram)
+        cross = (
+            P if noise is None else assemble_blocks(Sinv @ change @ noise_weight, gram)
+        )
+        projected = cross @ H.T @ P
+        correction += weight * (P @ Phi @ P - projected - projected.T)
 
-    # Term 2 needs Phi between the two P's, so it is a sum over s.
-    term2 = np.zeros_like(Phi)
-    for s_idx in range(w.size):
-        P_s = -assemble_blocks(Sinv @ Delta[s_idx] @ Sinv, gram)
-        term2 += w[s_idx] * (P_s @ Phi @ P_s)
+    extra = H @ correction @ H.T
+    return Phi, (extra + extra.T) / 2
 
-    return Phi, Phi @ (term1 - term2) @ Phi
+
+def coefficient_covariance(
+    Xs: Sequence[np.ndarray],
+    F: np.ndarray,
+    D: np.ndarray,
+    n: int,
+    lam_B_eff: float,
+    method: str,
+) -> np.ndarray:
+    """Evaluate sampling variance at the weights used to fit the coefficients.
+
+    Args:
+        Xs: Training designs.
+        F: Loadings.
+        D: Independent variances.
+        n: Number of independent rows.
+        lam_B_eff: Effective coefficient penalty held fixed for inference.
+        method: Plug-in ("plugin") or first-order correction ("kh").
+
+    Returns:
+        Fixed-weight sampling covariance with the optional first-order term.
+
+    Raises:
+        ValueError: If the covariance method is unknown.
+    """
+    if method not in ("kh", "plugin"):
+        raise ValueError(f"method must be one of ('kh', 'plugin'), got {method!r}")
+    widths = [X.shape[1] for X in Xs]
+    Fc, Dc = df_rescaled(F, D, n, widths)
+    Sigma = F @ F.T + np.diag(D)
+    # In balanced systems the rescale is scalar. Apply it after the solve.
+    balanced = len(set(widths)) == 1
+    noise = None if balanced else Fc @ Fc.T + np.diag(Dc)
+    k = F.shape[1]
+    derivatives = sigma_derivatives(F) if method == "kh" else np.empty((0, 0, 0))
+    Phi, extra = lambda_from_derivatives(
+        Xs,
+        Sigma,
+        derivatives,
+        rank=len(derivatives) - k * (k - 1) // 2,
+        lam_B=lam_B_eff,
+        noise=noise,
+    )
+    result = Phi + extra
+    if balanced:
+        result *= n / (n - widths[0])
+    return (result + result.T) / 2
 
 
 def kh_correction(

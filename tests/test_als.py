@@ -1,11 +1,4 @@
-import sys
-from pathlib import Path
-
 import numpy as np
-
-# Ensure the package root is on the path when tests run from within the
-# ``tests`` directory.
-sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from alsgls.als import als_gls
 from alsgls.ops import XB_from_Blist

@@ -49,12 +49,16 @@ class WoodburyWeight:
 
     d: ArrayLike
     F: ArrayLike | None
-    d_floor: float = 1e-12
+    d_floor: float = 0.0
     sv_tol: float = 1e-12
 
     def __post_init__(self) -> None:
         """Floor the diagonal and precompute the Woodbury pieces."""
         d = np.asarray(self.d, dtype=float).copy()
+        if not np.isfinite(self.d_floor) or self.d_floor < 0:
+            raise ValueError("d_floor must be finite and nonnegative")
+        if d.ndim != 1 or not np.isfinite(d).all() or np.any(d <= 0):
+            raise ValueError("d must be a vector of positive finite variances")
         d[d < self.d_floor] = self.d_floor
         self.d = d
         self._D_isqrt = 1.0 / np.sqrt(d)
@@ -256,11 +260,24 @@ def make_block_design_ops(X_blocks: Sequence[np.ndarray]):
 
     p_sizes = [X.shape[1] for X in X_blocks]
     cuts = np.cumsum([0, *p_sizes])
+    # Pack once for repeated batched products. Shared regressors need no copy.
+    shared = all(X is X_blocks[0] for X in X_blocks)
+    batch = None
+    if shared:
+        batch = X_blocks[0][None, :, :]
+    elif len(set(p_sizes)) == 1:
+        batch = np.stack(X_blocks)
 
     def X_dot(beta: np.ndarray) -> np.ndarray:
         beta = np.asarray(beta, dtype=float)
         if beta.shape[0] != cuts[-1]:
             raise ValueError("beta has incorrect length for the provided blocks")
+        if batch is not None:
+            # Match the row layout of the unbatched product. Different BLAS
+            # summation orders can change stopping points on flat likelihoods.
+            return np.ascontiguousarray(
+                (batch @ beta.reshape(K, p_sizes[0], 1))[:, :, 0].T
+            )
         Y = np.empty((N, K), dtype=float)
         for j, Xj in enumerate(X_blocks):
             bj = beta[cuts[j] : cuts[j + 1]]
@@ -271,6 +288,8 @@ def make_block_design_ops(X_blocks: Sequence[np.ndarray]):
         U = np.asarray(U, dtype=float)
         if U.shape != (N, K):
             raise ValueError("U must have shape (N, K)")
+        if batch is not None:
+            return (batch.swapaxes(1, 2) @ U.T[:, :, None]).ravel()
         out = np.empty(cuts[-1], dtype=float)
         for j, Xj in enumerate(X_blocks):
             uj = U[:, j]

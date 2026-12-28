@@ -1,11 +1,5 @@
-import sys
-from pathlib import Path
-
 import numpy as np
 import pytest
-
-# Ensure package root is on sys.path
-sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from alsgls.ops import (
     apply_siginv_to_matrix,

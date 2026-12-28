@@ -73,7 +73,7 @@ def select_rank_bic(
         Xs: Design matrices for each equation.
         Y: Response matrix.
         k_candidates: Candidate ranks to evaluate. Defaults to
-            range(1, min(K//2, 12)+1).
+            positive ranks through min(K//2, 12), subject to the parameter count.
         **als_kwargs: Additional arguments passed to als_gls().
 
     Returns:
@@ -100,7 +100,10 @@ def select_rank_bic(
                     "nll": nll,
                     "bic": bic,
                     "n_params": n_params,
-                    "converged": True,
+                    "converged": info["converged"],
+                    "sweeps": len(info["objective_trace"]) - 1,
+                    "cg_residual": info["cg"]["residual"],
+                    "sigma_success": info["sigma_steps"][-1]["success"],
                 }
             )
         except (np.linalg.LinAlgError, ValueError, RuntimeError) as exc:
@@ -117,9 +120,12 @@ def select_rank_bic(
                 }
             )
 
-    valid_results = [r for r in results if r.get("converged", False)]
+    valid_results = [r for r in results if r["converged"] and np.isfinite(r["bic"])]
     if not valid_results:
-        raise RuntimeError("BIC rank selection failed: no valid fits")
+        raise RuntimeError(
+            "BIC rank selection failed: no valid fits converged."
+            " Check ranks or increase the solver budgets."
+        )
 
     best = min(valid_results, key=lambda x: x["bic"])
     return best["k"], results
@@ -133,19 +139,22 @@ def select_rank_cv(
     random_state: int | np.random.Generator | None = None,
     **als_kwargs: Any,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Select rank by k-fold cross-validation on validation NLL.
+    """Select by mean held-out negative log likelihood per row.
+
+    Each row has equal weight. The spread is the weighted standard deviation of
+    the fold means. A failed fold disqualifies its rank and leaves no spread.
 
     Args:
         Xs: Design matrices for each equation.
         Y: Response matrix.
         k_candidates: Candidate ranks to evaluate. Defaults to
-            range(1, min(K//2, 12)+1).
+            positive ranks through min(K//2, 12), subject to the parameter count.
         n_folds: Number of cross-validation folds.
         random_state: Random state for reproducible fold splits.
         **als_kwargs: Additional arguments passed to als_gls().
 
     Returns:
-        best_k: The rank with minimum mean CV NLL.
+        best_k: The rank with minimum NLL per held-out row.
         results: Per-rank results containing 'k', 'cv_nll', 'cv_std', 'fold_nlls'.
 
     Raises:
@@ -156,7 +165,11 @@ def select_rank_cv(
     if k_candidates is None:
         k_candidates = _default_k_candidates(K)
 
-    if n_folds < 2:
+    if (
+        isinstance(n_folds, bool)
+        or not isinstance(n_folds, (int, np.integer))
+        or n_folds < 2
+    ):
         raise ValueError("n_folds must be at least 2")
     if n_folds > N:
         raise ValueError(f"n_folds={n_folds} cannot exceed N={N}")
@@ -167,8 +180,10 @@ def select_rank_cv(
     folds = np.array_split(indices, n_folds)
 
     results: list[dict[str, Any]] = []
+    sizes = np.array([len(fold) for fold in folds])
     for k in k_candidates:
         fold_nlls = []
+        errors = []
         for i in range(n_folds):
             val_idx = folds[i]
             train_idx = np.concatenate([folds[j] for j in range(n_folds) if j != i])
@@ -179,22 +194,43 @@ def select_rank_cv(
             Y_val = Y[val_idx]
 
             try:
-                B, F, D, _, _ = als_gls(Xs_tr, Y_tr, k=k, **als_kwargs)
+                B, F, D, _, info = als_gls(Xs_tr, Y_tr, k=k, **als_kwargs)
+                if not info["converged"]:
+                    raise RuntimeError("fit did not converge")
                 R_val = Y_val - XB_from_Blist(Xs_val, B)
                 val_nll = nll_per_row(R_val, F, D)
                 fold_nlls.append(val_nll)
-            except (np.linalg.LinAlgError, ValueError, RuntimeError):
+            except (np.linalg.LinAlgError, ValueError, RuntimeError) as exc:
                 fold_nlls.append(np.inf)
+                errors.append(f"Fold {i + 1}: {exc}")
 
-        cv_nll = float(np.mean(fold_nlls))
-        cv_std = float(np.std(fold_nlls))
+        # Each held-out row carries the same weight even for unequal folds.
+        valid = bool(np.isfinite(fold_nlls).all())
+        cv_nll = float(np.average(fold_nlls, weights=sizes)) if valid else np.inf
+        cv_std = None
+        if valid:
+            cv_std = float(
+                np.sqrt(
+                    np.average((np.asarray(fold_nlls) - cv_nll) ** 2, weights=sizes)
+                )
+            )
         results.append(
-            {"k": k, "cv_nll": cv_nll, "cv_std": cv_std, "fold_nlls": fold_nlls}
+            {
+                "k": k,
+                "cv_nll": cv_nll,
+                "cv_std": cv_std,
+                "fold_nlls": fold_nlls,
+                "converged": valid,
+                "errors": errors,
+            }
         )
 
     valid_results = [r for r in results if np.isfinite(r["cv_nll"])]
     if not valid_results:
-        raise RuntimeError("CV rank selection failed: no valid fits")
+        raise RuntimeError(
+            "CV rank selection failed: no valid fits on every fold."
+            " Check ranks or increase the solver budgets."
+        )
 
     best = min(valid_results, key=lambda x: x["cv_nll"])
     return best["k"], results

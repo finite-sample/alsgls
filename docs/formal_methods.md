@@ -18,17 +18,11 @@ $$
 y_i = (y_{i1}, \ldots, y_{iK})^T \in \mathbb{R}^K
 $$
 
-The full model in matrix form:
-
-$$
-Y = X B + E
-$$
-
-where:
-- $Y \in \mathbb{R}^{N \times K}$: response matrix
-- $X_j \in \mathbb{R}^{N \times p_j}$: design matrix for equation $j$
-- $B_j \in \mathbb{R}^{p_j}$: coefficient vector for equation $j$
-- $E \in \mathbb{R}^{N \times K}$: error matrix
+Equation $j$ has a design $X_j$ with $N$ rows and $p_j$ columns.
+Write $\hat Y=[X_1\beta_1,\ldots,X_K\beta_K]$ and $E=Y-\hat Y$.
+For the coefficient calculation, stack columns of $Y$ end to end.
+With $Z=\operatorname{blockdiag}(X_1,\ldots,X_K)$, the stacked mean
+is $Z\beta$ and the error covariance is $\Sigma\otimes I_N$.
 
 ### Error Distribution
 
@@ -56,12 +50,10 @@ where:
 - $F \in \mathbb{R}^{K \times k}$: factor loadings matrix with $k \ll K$
 - $D = \text{diag}(d_1, \ldots, d_K)$: diagonal idiosyncratic variances with $d_j > 0$
 
-**Parameter Count:**
-- Full covariance: $K(K+1)/2$ parameters
-- Factor model: $Kk + K$ parameters
-- Reduction ratio: $\frac{K+1}{2(k+1)} \approx \frac{K}{2k}$ when $K \gg k$
-
----
+The factor representation stores $Kk+K$ numbers. An orthogonal rotation
+of $F$ leaves the covariance unchanged, so a regular rank-$k$ model uses
+$Kk+K-k(k-1)/2$ free covariance parameters. The count must fit within
+$K(K+1)/2$. Passing that check alone does not establish identification.
 
 ## 2. Optimization Problem
 
@@ -73,7 +65,7 @@ $$
 \mathcal{L}(\beta, F, D) = \frac{N}{2} \left[ K \log(2\pi) + \log |\Sigma| + \text{tr}(\Sigma^{-1} S) \right]
 $$
 
-where $S = \frac{1}{N} \sum_{i=1}^N r_i r_i^T$ is the sample covariance of residuals $r_i = y_i - X_i \beta$.
+where $S = \frac{1}{N} \sum_{i=1}^N r_i r_i^T$ is the sample covariance of residuals $r_i = y_i - \hat y_i$.
 
 **Per-observation NLL** (used in the code):
 
@@ -130,7 +122,7 @@ $$
 
 ### Proof
 
-Using the matrix determinant lemma for $|A + UCV| = |C^{-1}| |A| |C + VA^{-1}U|$:
+Using the matrix determinant lemma for $|A + UCV| = |C| |A| |C^{-1} + VA^{-1}U|$:
 
 $$
 |FF^T + D| = |I_k|^{-1} |D| |I_k + F^T D^{-1} F| = |D| |I_k + F^T D^{-1} F|
@@ -148,391 +140,186 @@ where $L$ is the Cholesky factor of $C = I_k + F^T D^{-1} F$.
 
 ---
 
-## 5. ALS Algorithm
+## 5. Estimation
 
-### Block Coordinate Descent Structure
+Write $v$ for the average across equations of the initial OLS residual
+variances. The solver fixes $\lambda=\text{lam_B}/v$ and a lower bound
+$d_{\min}=v\,\text{d_floor}$ before alternating. It uses $v=1$ if the
+empirical scale vanishes. With positive $v$, multiplying every response by
+$s$ multiplies the bound by $s^2$ and divides the penalty by $s^2$. A
+change in just one equation changes both quantities for the entire system.
+If the bound exceeds even the OLS residual mean square in another equation,
+the model cannot represent that equation's OLS residual variance. The
+solver warns for such equations when $N>p_j$.
 
-The algorithm alternates between three blocks:
+To fit in prespecified modeling units, divide response $j$ by $s_j>0$.
+Let $Q$ be diagonal with $s_j$ repeated once per coefficient of equation
+$j$. Report $Q\hat\beta$ and $Q\widehat{\mathrm{Cov}}(\hat\beta)Q^T$
+in the original units. This transforms the fit computed in modeling units,
+including the choice of ridge penalty and floor made on that scale.
 
-1. **β-step:** Update regression coefficients given $(F, D)$
-2. **F-step:** Update factor loadings given $(\beta, D)$
-3. **D-step:** Update diagonal variances given $(\beta, F)$
-
-### β-Step: Weighted Least Squares
-
-Given $\Sigma$, the optimal $\beta$ solves:
-
-$$
-\hat{\beta} = \arg\min_\beta \sum_{i=1}^N (y_i - X_i \beta)^T \Sigma^{-1} (y_i - X_i \beta)
-$$
-
-This is equivalent to the normal equations:
-
-$$
-\left( \sum_j X_j^T \Sigma^{-1}_{jj} X_j + \lambda_B I \right) \beta_j = \sum_j X_j^T (\Sigma^{-1} Y)_j
-$$
-
-Solved via matrix-free conjugate gradient using the Woodbury identity.
-
-### Sigma-Step: Closed Form
-
-Given $D$, the maximizing $F$ is available in closed form. Write $S = R^T R / N$
-and let $(\theta_1, p_1), \dots, (\theta_K, p_K)$ be the eigenpairs of
-$D^{-1/2} S D^{-1/2}$ in decreasing order, $P = (p_1, \dots, p_k)$ and
-$\Theta = \mathrm{diag}(\theta_1, \dots, \theta_k)$. Then
+The objective per row is
 
 $$
-F = D^{1/2} P (\Theta - I_k)^{1/2},
+J = \ell + \frac{\lambda}{2N}\beta^T\beta.
 $$
 
-with eigenvalues below 1 truncated to zero. This is the classical result of
-Lawley (see Lawley and Maxwell 1971, and eq. 8 of Fukasaku et al.,
-arXiv:2402.08181), and it is what `stats::factanal` in R and
-`sklearn.decomposition.FactorAnalysis` both compute.
-
-In implementation the eigendecomposition is never formed. Since
-$D^{-1/2} S D^{-1/2} = Z^T Z$ for $Z = R D^{-1/2} / \sqrt{N}$, the required
-eigenvectors are the top $k$ right singular vectors of the $N \times K$ matrix
-$Z$ and the eigenvalues are its squared singular values. No $K \times K$ matrix
-is materialised.
-
-Given $F$, the other stationarity condition is
+Let $W=\Sigma^{-1}\otimes I_N$, $G=Z^TWZ$, $H=(G+\lambda I)^{-1}$,
+and $y=\operatorname{vec}(Y)$ in equation order. At fixed covariance,
+the coefficient equations are
 
 $$
-d_j = \max\left( S_{jj} - (FF^T)_{jj}, d_{\min} \right),
+(G+\lambda I)\beta=Z^TWy.
 $$
 
-with $d_{\min} > 0$ for positive definiteness.
+Conjugate gradients use matrix products with $Z$ and $W$ without building
+the stacked matrices. The solver accepts a new coefficient vector if the
+change in the penalized quadratic is nonpositive. At fixed $\beta$ the
+penalty is constant.
 
-**What this is not.** $\mathrm{diag}(S - FF^T)$ is *not* the conditional
-maximiser of $D$ at fixed $F$. That condition is
-$\mathrm{diag}\!\left(\Sigma^{-1}(\Sigma - S)\Sigma^{-1}\right) = 0$, which has
-no closed-form solution. The pair above is a fixed point of the *joint*
-stationarity conditions, so alternating them is a fixed-point iteration rather
-than coordinate-wise maximization and carries no descent guarantee of its own.
-The implementation therefore evaluates the likelihood at every inner iteration
-and returns the best iterate seen, which is what makes Theorem 1 hold.
-
----
-
-## 6. Convergence Properties
-
-### Theorem 1 (Monotonicity)
-
-**Statement:** The NLL sequence $\{\ell^{(t)}\}$ is non-increasing: $\ell^{(t+1)} \leq \ell^{(t)}$.
-
-**Proof:**
-- The β-step minimizes NLL exactly at fixed $\Sigma$, and reverts if the solve
-  lands short
-- The Σ-step returns the best iterate it evaluated, and is only accepted if it
-  improves on the incumbent
-- Neither step is accepted unless it lowers $\ell$
-
-Combined, each sweep satisfies $\ell^{(t+1)} \leq \ell^{(t)}$. □
-
-Note that the guard in the Σ-step is doing real work: the inner alternation is a
-fixed-point iteration and can in principle step past the optimum, so
-monotonicity comes from measuring the likelihood rather than from the form of
-the update.
-
-### Theorem 2 (Convergence to Stationary Point)
-
-**Statement:** Under regularity conditions, the sequence $(\beta^{(t)}, F^{(t)}, D^{(t)})$ converges to a stationary point of $\ell$.
-
-Both blocks are now exact, so there is no separate penalized objective to
-converge to instead: with $\lambda_B = 0$ the fixed point is the maximum
-likelihood estimate. The ridge $\lambda_B$ is expressed relative to the residual
-variance scale, so the fit is equivariant under $Y \to sY$ rather than depending
-on the units of $Y$.
-
-On the number of sweeps: the shipped defaults (8 for `als_gls`, 12 for
-`ALSGLS`) reach the fixed point on the problems tested, which the previous
-gradient-based F-step did not — it needed on the order of 1000. The test
-`test_the_default_sweep_budget_is_enough` gates this.
-
-**Proof sketch:**
-1. NLL is bounded below (by $-\infty$ from log-det, regularized to prevent this)
-2. The sequence is monotonically non-increasing (Theorem 1)
-3. Monotone bounded sequences converge
-4. Limit point satisfies first-order optimality conditions
-
-□
-
-### Regularity Conditions
-
-1. $E[X_j^T X_j]$ is full rank for each $j$
-2. $d_{\min} > 0$ enforces bounded eigenvalues
-3. Ridge regularization $\lambda_B > 0$ ensures strict convexity in the β block
-
----
-
-## 7. Statistical Properties
-
-### Consistency
-
-**Proposition:** Under standard regularity conditions, as $N \to \infty$:
+For residuals $R$ and fixed diagonal $D$, take the leading $k$ right singular
+vectors $P$ of $R D^{-1/2}/\sqrt N$ with singular values $s_j$. The loadings
 
 $$
-\hat{\beta}_j \xrightarrow{p} \beta_j^0, \quad j = 1, \ldots, K
+F=D^{1/2}P\,\operatorname{diag}\left(\sqrt{\max(s_j^2-1,0)}\right)
 $$
 
-**Proof sketch:** With correctly specified $\Sigma$, GLS is consistent. With estimated $\hat{\Sigma}$, feasible GLS retains consistency under mild conditions on rate of convergence of $\hat{\Sigma}$.
-
-### Efficiency
-
-When $\Sigma$ is known, GLS achieves the Gauss-Markov lower bound for linear unbiased estimators:
+minimize the conditional negative log likelihood. Substituting this solution
+leaves a numerical optimization over the log diagonal variances. L-BFGS-B
+uses the partial derivative at the optimizing loadings,
 
 $$
-\text{Var}(\hat{\beta}_{GLS}) = (X^T (\Sigma^{-1} \otimes I_N) X)^{-1}
+\frac{\partial\ell}{\partial\log d_j}
+=\tfrac12 d_j [\Sigma^{-1}-\Sigma^{-1} S \Sigma^{-1}]_{jj}.
 $$
 
-With estimated $\hat{\Sigma}$, asymptotic efficiency is preserved under regularity conditions.
+The calculation standardizes each residual column by its own scale $a_j$,
+the square root of the larger of $S_{jj}$ and $d_{\min}$. Equation $j$ then
+has lower bound $d_{\min}/a_j^2$ on its standardized variance. The reported
+likelihood and inverse both use the returned positive diagonal.
 
-### Asymptotic Distribution
+## 6. What convergence means
 
-Under standard conditions:
+The covariance step compares the proposed loss with the loss immediately
+after the coefficient step. Both acceptance checks therefore target the
+same $J$. In exact arithmetic accepted updates cannot increase $J$. A
+positive variance floor bounds the log determinant below, so a decreasing
+sequence of objective values has a limit. This argument gives no guarantee
+of a stationary parameter vector or a global optimum.
 
-$$
-\sqrt{N}(\hat{\beta} - \beta^0) \xrightarrow{d} \mathcal{N}(0, V)
-$$
+The stopping tolerance is `rel_tol` times
+$\max(1,|J_{\rm previous}-K\log(v)/2|)$. The subtraction removes the
+additive shift in the log likelihood when all responses change units.
+The solver checks the change again after solving the coefficient equations
+at the returned covariance. `info["converged"]` also requires successful
+covariance optimization and a sufficiently small coefficient residual.
+A fixed-rank fit returns its best iterate at the budget limit. Inspect
+`sigma_steps` for optimizer messages and projected gradients, and `cg`
+for the final residual norm. `objective_trace` records $J$ and `nll_trace`
+records $\ell$.
 
-where $V$ is the asymptotic variance matrix, and feasible GLS with a
-consistently estimated $\hat\Sigma$ has the same first-order limit as GLS at
-the true $\Sigma$.
+## 7. Sampling variation
 
-### What the reported standard errors are, and are not
+The following calculations assume independent rows, a correctly specified
+conditional mean and a nonsingular penalized normal matrix. Treat the
+selected rank and effective penalty as fixed. At fixed weights the
+coefficient estimate is $Ay$ with $A=HZ^TW$. If response noise has
+covariance $C$, its sampling covariance is $ACA^T$. When $C=W^{-1}$
+this reduces to $HGH$. Only at zero ridge does this reduce further to $H$.
 
-`cov_params` reports
+The plug-in estimate uses the fitted weights in $A$. To allow for fitting
+the regressions it estimates the noise as
+$C=(L\hat\Sigma L)\otimes I_N$ with
+$L_{jj}=\sqrt{N/(N-p_j)}$. This degrees-of-freedom adjustment is an
+approximation, particularly for ridge. With equal predictor counts it
+multiplies the covariance by a common scalar. With unequal counts it changes
+the noise matrix while preserving the weights that produced the estimate.
 
-$$
-\widehat{\operatorname{Var}}(\hat\beta) = \left(X^T \hat\Sigma_c^{-1} X + \lambda I\right)^{-1},
-\qquad
-\hat\Sigma_c = \operatorname{diag}(\sqrt c)\,\hat\Sigma\,\operatorname{diag}(\sqrt c),
-\quad c_j = \frac{N}{N - p_j},
-$$
-
-the variance of a GLS estimator whose covariance is *known*, evaluated at the
-estimated one after the degrees-of-freedom rescale every SUR package applies
-(`linearmodels` `debiased=True`, R `systemfit` `"geomean"`, Stata `sureg, dfk`).
-Since $\hat\Sigma = \hat F\hat F^T + \operatorname{diag}(\hat D)$, the rescale
-is applied as $\hat F \to \operatorname{diag}(\sqrt c)\hat F$,
-$\hat D \to c \odot \hat D$, which preserves the structure exactly.
-
-This understates the finite-sample variance, and the shortfall has two parts.
-Freedman and Peters (1984, *JASA* 79, 97–106, Theorem 1) order them as
-
-$$
-\operatorname{Var}(\hat\beta_{\text{FGLS}}) \;>\; \operatorname{Var}(\hat\beta_{\text{GLS}}) \;>\; E\!\left[\widehat{\operatorname{Var}}(\hat\beta)\right].
-$$
-
-The right inequality is Jensen's: $(X^T\Sigma^{-1}X)^{-1}$ is concave in
-$\Sigma$, so a noisy $\hat\Sigma$ biases the plug-in down even when unbiased.
-The left is the extra spread feasible GLS carries over infeasible GLS. No
-formula evaluated at a single $\hat\Sigma$ can see the left inequality.
-
-**Measured**, on a 4-equation, 3-regressor, rank-1 system, 300 replicates,
-$\text{se ratio} = $ mean reported SE / actual spread of $\hat\beta$:
-
-| | mean SE | sd$(\hat\beta)$ | se ratio |
-|---|---|---|---|
-| plug-in at $\hat\Sigma$ | 0.144 | 0.211 | 0.69 |
-| oracle GLS at the true $\Sigma$ | 0.186 | 0.182 | 1.03 |
-| $\hat\beta_{\text{FGLS}}$, SE at the true $\Sigma$ | 0.186 | 0.211 | 0.88 |
-
-The oracle is calibrated, so the formula is right and its inputs are not.
-The third row is the ceiling on any correction that keeps $\hat\Sigma$ fixed:
-0.88 at $n = 20$, 0.92 at $n = 30$, above 0.98 from $n = 50$.
-
-The shortfall tracks the number of covariance parameters over the sample. With
-$r = Kk + K - k(k-1)/2$ and $n$ fixed at 40:
-
-| $r/(nK)$ | 0.050 | 0.069 | 0.072 | 0.094 | 0.106 | 0.144 |
-|---|---|---|---|---|---|---|
-| se ratio | 0.92 | 0.87 | 0.85 | 0.83 | 0.75 | 0.67 |
-
-which is the $O(r/n)$ nuisance-parameter cost the theory predicts, and is why
-the low-rank structure is what makes small $n$ feasible at all: an unstructured
-$\hat\Sigma$ at $K = 60$, $n = 20$ is singular.
-
-### Calibrated inference: `bootstrap()`
-
-The literature on SUR inference is unanimous that the fix is not a better
-standard error but a better *statistic* (Rilstone and Veall 1996; Fiebig and
-Kim 2000; Horowitz 2019). `bootstrap(B, method, seed)` refits $F$, $D$ and
-$\beta$ on each of $B$ resampled datasets and records the studentised
-deviation
+The default Kackar-Harville adjustment approximates the extra variability
+from estimating those weights. For covariance parameters $\theta_i$ write
+$S_i=\partial\Sigma/\partial\theta_i$ and $V_i=S_i\otimes I_N$. Differentiating
+the linear map at fixed penalty gives
 
 $$
-t^{(b)} = \frac{\hat\beta^{(b)} - \hat\beta}{\widehat{\text{se}}^{(b)}},
+A_i=-H Z^T W V_i W(I-ZA).
 $$
 
-with $\widehat{\text{se}}^{(b)}$ the replicate's *own* plug-in. The plug-in is
-biased the same way inside each replicate as in the sample, so the quantiles
-of $t^{(b)}$ absorb the bias, and the percentile-$t$ interval
+With expected Gaussian information
+$\mathcal I_{ij}=(N/2)\operatorname{tr}(\Sigma^{-1}S_i\Sigma^{-1}S_j)$,
+the approximation adds
 
 $$
-\left[\hat\beta - t^*_{1-\alpha/2}\,\widehat{\text{se}},\;
-      \hat\beta - t^*_{\alpha/2}\,\widehat{\text{se}}\right]
+\sum_{i,j}(\mathcal I^+)_{ij}\, A_i C A_j^T.
 $$
 
-is the calibrated object. The bootstrap standard error `bse` is reported too,
-but is itself biased down (Freedman and Peters measured 20–30%), because each
-replicate is drawn from a $\hat\Sigma$ that is too small.
+The implementation rescales the derivative directions before taking a
+generalized inverse on the estimable subspace. Directions that merely
+rotate the factors leave $\Sigma$ unchanged. The formula measures local
+sensitivity on centered errors. It omits changes in the shrinkage bias,
+selection of the penalty and rank, and higher-order terms. The approximation
+can be poor near a variance boundary.
 
-Three schemes, all refitting $\Sigma$: `"parametric"` draws from the fitted
-$\hat F\hat F^T + \operatorname{diag}(\hat D)$; `"wild"` multiplies each
-residual row by a Rademacher sign, which preserves the cross-equation
-structure without a distributional assumption; `"residual"` resamples whole
-residual rows. Pairs resampling is deliberately absent: at $n = 20$ a
-with-replacement draw has about 63% distinct rows, and a factor covariance
-fitted to a dozen distinct $K$-vectors is not a replicate of anything.
+Coefficient and pointwise prediction intervals use a Student t reference
+with $NK-\sum_j p_j$ degrees of freedom. This reference is approximate.
+A prediction interval for a new observation also includes the corresponding
+fitted residual variance. None of these intervals allows for serial correlation.
 
-### The default standard error: Kackar–Harville
+### Bootstrap inference
 
-Kackar and Harville (1984, *JASA* 79, 853–862) write the variance of the
-feasible estimator, to first order, as $\Phi + \Lambda$ with
+Each draw refits coefficients, loadings and diagonal variances at the
+selected rank. The parametric scheme draws Gaussian errors, the wild scheme
+flips signs by row, and residual resampling draws entire residual rows.
+All preserve the equation grouping and assume independent rows.
+The bootstrap uses the same plug-in formula for the parent and every draw.
+For each coefficient compute $t_b^*=(\hat\beta_b-\hat\beta)/s_b$.
+The interval endpoints are $\hat\beta-q_{1-\alpha/2}s$ and
+$\hat\beta-q_{\alpha/2}s$, where $q$ denotes quantiles of those simulated
+statistics and $s$ is the parent plug-in standard error. The bootstrap
+standard error `bse` is the spread of the refitted coefficients.
+For a two-sided test against zero the p-value is
+$(1+\#\{|t_b^*|\geq|\hat\beta/s|\})/(B+1)$.
 
-$$
-\Lambda = \sum_{i,j} W_{ij}\,\Phi\left(Q_{ij} - P_i \Phi P_j\right)\Phi,
-\qquad
-P_i = -X^T V^{-1}\frac{\partial V}{\partial\theta_i}V^{-1}X,
-\quad
-Q_{ij} = X^T V^{-1}\frac{\partial V}{\partial\theta_i}V^{-1}\frac{\partial V}{\partial\theta_j}V^{-1}X,
-$$
+In the four-equation Gaussian experiment in `tests/test_standard_errors.py`,
+we ran 100 independent datasets of 20 rows with 99 parametric draws each.
+The nominal 95% intervals for the first coefficient of each equation covered
+the truth 89, 93, 94 and 92 times. The four zero coefficients saw 4, 2, 6
+and 6 rejections at 5%. All parent fits and 9,881 of 9,900 draws converged.
+Every draw was retained. With only 100 independent trials per coefficient,
+a coverage rate near 95% has a simulation standard error of about two
+percentage points. These results do not establish general calibration.
 
-$W = \operatorname{Cov}(\hat\theta)$ the inverse expected information
-$I_{ij} = \tfrac{n}{2}\operatorname{tr}(\Sigma^{-1}\partial_i\Sigma\,\Sigma^{-1}\partial_j\Sigma)$.
-Here $V = \Sigma\otimes I_n$ and $\Sigma = FF^T + \operatorname{diag}(D)$, so
-every piece is $X^T(M\otimes I)X$ for a $K\times K$ matrix $M$ — the same block
-assembly as the GLS normal matrix — with
-$\partial\Sigma/\partial F_{ab} = e_a f_b^T + f_b e_a^T$ and
-$\partial\Sigma/\partial D_a = e_a e_a^T$. `cov_params` reports
-$\Phi_c + \Lambda$ at the df-rescaled $\hat\Sigma_c$; `covariance("plugin")`
-reports $\Phi_c$ alone, which is what linearmodels, systemfit and Stata report.
-SAS ships the same first-order term as `DDFM=KR(FIRSTORDER)` and applies it to
-its factor-analytic `TYPE=FA0()` structure.
+## 8. Storage and computation
 
-**Rotation.** $F \to FQ$ leaves $\Sigma$ fixed, so $I$ is singular in
-$k(k-1)/2$ directions. Along them $\partial\Sigma/\partial\theta$ vanishes, so
-$P$ and $Q$ vanish and $\Lambda$ does not depend on how $W$ is completed there
-(two generalized inverses differ by a term supported on the null space, which
-the vanishing derivatives annihilate). $W$ is the pseudo-inverse of rank
-$r - k(k-1)/2$; the test suite checks $\Lambda(FQ) = \Lambda(F)$ to $10^{-16}$.
+The Woodbury representation stores $K(k+1)$ numbers. Applying the weights
+also uses residual arrays of size $N K$. The reduced singular value
+decomposition computes all $\min(N,K)$ singular vectors before truncation.
+Inference can be much larger. With $r=K(k+1)$ covariance parameters, the
+derivative array alone contains $rK^2$ numbers and the information matrix
+contains $r^2$. At $K=120$ and $k=3$, these arrays use about 55.3 MB and
+1.84 MB in double precision. Neither number measures peak memory.
 
-**What it corrects, measured.** Evaluated at the *true* $(F, D)$ on the
-4-equation, rank-1 fixture at $n=20$, $\Phi+\Lambda$ gives an se ratio of 0.98
-(0.995 with the Monte Carlo $\operatorname{Cov}(\hat\theta)$ in place of
-$I^{-1}$), against 0.94 for $\Phi$ alone: the term is the FGLS-over-GLS excess,
-and it is essentially exact. An independent check: for two equations with
-orthogonal regressors and an unstructured $\Sigma$, the machinery gives
-$\Lambda/\Phi = 1/T$ exactly, for every coefficient and every correlation, and
-Monte Carlo on that design gives $1.076, 1.037, 1.010$ for
-$\operatorname{Var}/\Phi$ at $T = 20, 40, 80$ against $1.05, 1.025, 1.0125$.
+## 9. Rank selection
 
-**What it does not correct.** Evaluated at $(\hat F, \hat D)$:
-
-| $n$ | plug-in | + df rescale | + df + Kackar–Harville (default) |
-|---|---|---|---|
-| 20 | 0.784 | 0.851 | **0.885** |
-| 40 | 0.907 | 0.943 | **0.963** |
-| 100 | 0.948 | 0.963 | **0.972** |
-| 200 | — | 0.994 | **0.996** |
-
-At $n=20$ the remaining gap is the bias of $\hat\Phi$ itself: $\hat\Sigma$ from
-an ML factor fit at $r/(nK) = 0.1$ is far noisier and more shrunk than a sample
-covariance, and $(X^T\Sigma^{-1}X)^{-1}$ is concave in $\Sigma$. With an
-*unstructured* $\hat\Sigma$ on the two-equation design the plug-in is nearly
-unbiased ($0.92$–$1.15$), so this is a factor-model effect, not a generic SUR
-one.
-
-**Why not Kenward–Roger.** Kenward and Roger (1997) add a second-order term to
-correct that bias: $\Phi_A = \hat\Phi + 2\Lambda - R^*$ with
-$R^* = \tfrac12\sum W_{ij}\Phi R_{ij}\Phi$ and $R_{ij}$ built from
-$\partial^2\Sigma$, which is nonzero here because $\Sigma$ is quadratic in $F$.
-Measured on the same fixture it makes things worse — 0.774 against the
-plug-in's 0.784 — because the expansion predicts $\hat\Phi$'s bias as $+2\%$
-when it is $-31\%$; the $O(n^{-1})$ expansion is not accurate at this
-nuisance ratio. That is the documented failure mode: Kenward and Roger (2009,
-*CSDA* 53) report the 1997 form "does not perform as well" for covariance
-structures nonlinear in their parameters, and the second-derivative term is
-also not invariant to the choice of generalized inverse under rotation. So the
-second-order term is not used, and the calibrated object at small $n$ remains
-`bootstrap()`.
-
-### Identification
-
-The $k$-factor model spends $r = Kk + K - k(k-1)/2$ parameters on a covariance
-with $K(K+1)/2$ free entries. When $r$ exceeds that — Ledermann's bound,
-$(K-k)^2 < K + k$ — the loadings are not identified, the likelihood has a ridge
-of maxima, and any inference built on $\hat\Sigma$ is inference on a quantity
-the data cannot pin down. R's `factanal` refuses with "degrees of freedom < 0";
-so does `als_gls`. At $K = 4$ only $k = 1$ is identified; $K = 6$ admits
-$k \le 3$; $K = 20$ admits $k \le 14$.
-
----
-
-## 8. Complexity Analysis
-
-### Memory Complexity
-
-| Component | Size | Total |
-|-----------|------|-------|
-| Factor matrix $F$ | $K \times k$ | $Kk$ |
-| Diagonal $D$ | $K$ | $K$ |
-| Latent scores (implicit) | $N \times k$ | $Nk$ |
-| Woodbury core $C$ | $k \times k$ | $k^2$ |
-
-**Total:** $O(Kk + Nk + k^2) = O((K+N)k)$ when $k \ll K$.
-
-**Comparison:** Dense GLS requires $O(K^2)$ for $\Sigma^{-1}$.
-
-### Time Complexity Per Sweep
-
-| Operation | Complexity |
-|-----------|------------|
-| Woodbury factors | $O(Kk^2 + k^3)$ |
-| β-step (CG) | $O(T_{CG} \cdot Nkp)$ |
-| Gradient of F | $O(NK k + K k^2)$ |
-| D update | $O(NK)$ |
-
-**Total per sweep:** $O(T_{CG} \cdot NKp + NK k)$
-
----
-
-## 9. Rank Misspecification
-
-### Over-Specification ($k > k_0$)
-
-When the true rank is $k_0 < k$:
-- Extra factors absorb noise
-- Slight efficiency loss
-- No asymptotic bias
-
-### Under-Specification ($k < k_0$)
-
-When the true rank is $k_0 > k$:
-- Omitted factor structure remains in residuals
-- Potential bias in $\hat{\beta}$
-- Model misspecification
-
-### Practical Guidance
-
-Use information criteria for rank selection:
+The parameter-count bound is $(K-k)^2\ge K+k$. For eligible, converged fits
+the reported criterion is
 
 $$
-\text{BIC}(k) = N \cdot \ell(k) + \frac{1}{2} p(k) \log(N)
+\operatorname{BIC}(k)=2N\ell(k)+
+\left[\sum_j p_j + Kk+K-k(k-1)/2\right]\log N.
 $$
 
-where $p(k) = Kk + K - k(k-1)/2 + \sum_j p_j$ is the number of free parameters:
-the $Kk$ loadings less the $k(k-1)/2$ rotations $F \to FQ$ that leave $FF^T$
-fixed and so are not identified, the $K$ diagonal variances, and the regression
-coefficients. R's `factanal` reports the complementary
-$\mathrm{df} = ((K-k)^2 - K - k)/2$.
+This uses the unpenalized likelihood at the returned coefficients. With
+ridge or at a boundary, treat the parameter count as a model comparison
+heuristic. Cross-validation averages held-out negative log likelihood with
+weights proportional to fold size. A rank must converge on every fold.
+The reported spread is a weighted standard deviation of fold means.
 
----
+Overfitting the covariance can reduce precision. A misspecified covariance
+can also distort intervals even when the conditional mean is right.
+Compare against independent regressions on the outcome of interest.
+The rank search begins at one factor and does not include that baseline.
 
 ## References
 
-- Woodbury, M.A. (1950). Inverting modified matrices. Memorandum Report 42.
-- Bai, J., & Ng, S. (2002). Determining the number of factors in approximate factor models. Econometrica.
+- Woodbury, M. A. (1950). Inverting modified matrices. Memorandum Report 42.
 - Zellner, A. (1962). An efficient method of estimating seemingly unrelated regressions. JASA.

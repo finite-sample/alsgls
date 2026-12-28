@@ -1,6 +1,7 @@
 import numpy as np
+import pytest
 
-from alsgls.metrics import nll_per_row
+from alsgls.metrics import mse, nll_per_row
 
 
 def test_nll_matches_explicit():
@@ -19,3 +20,9 @@ def test_nll_matches_explicit():
     nll_explicit = 0.5 * (quad / N + logdet + K * np.log(2 * np.pi))
 
     assert np.allclose(nll_func, nll_explicit)
+
+
+def test_mse_does_not_broadcast_over_rows():
+    x = np.arange(4)
+    with pytest.raises(ValueError, match="identical shapes"):
+        mse(x, x[:, None])

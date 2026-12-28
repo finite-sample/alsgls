@@ -158,9 +158,7 @@ class TestResidualDegreesOfFreedom:
     def test_wide_system_df_does_not_collapse(self):
         _, _, res = self._wide_system()
         assert len(res.params) > res.model.nobs, "test setup must have p_total > N"
-        assert res.df_resid > 1, (
-            "d.o.f. collapsed to 1; the t reference distribution is wrong"
-        )
+        assert res.df_resid > 1, "Invalid t reference degrees of freedom"
 
     def test_conf_int_width_matches_correct_df(self):
         _, _, res = self._wide_system()
@@ -276,6 +274,4 @@ class TestVarianceFloorIsRelative:
 
         base = fit_at(1.0)
         for scale in (1e-2, 1e-4):
-            assert np.max(np.abs(fit_at(scale) - base)) < 1e-3, (
-                f"B is not invariant at s={scale}"
-            )
+            assert np.max(np.abs(fit_at(scale) - base)) < 1e-3, f"scale={scale}"

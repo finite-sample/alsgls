@@ -106,3 +106,24 @@ def test_linear_operator_shapes():
     dual = rng.standard_normal(N * K)
     res_t = op.rmatvec(dual)
     assert res_t.shape == (P,)
+
+
+@pytest.mark.parametrize("widths", [(3, 3, 3), (3, 2, 1), None])
+def test_design_products_against_explicit_blocks(widths):
+    rng = np.random.default_rng(83)
+    Xs = (
+        [rng.normal(size=(9, 3))] * 3
+        if widths is None
+        else [rng.normal(size=(9, p)) for p in widths]
+    )
+    blocks = [rng.normal(size=X.shape[1]) for X in Xs]
+    U = rng.normal(size=(9, 3))
+    forward, transpose = make_block_design_ops(Xs)
+    np.testing.assert_allclose(
+        forward(np.concatenate(blocks)),
+        np.column_stack([X @ b for X, b in zip(Xs, blocks, strict=True)]),
+    )
+    np.testing.assert_allclose(
+        transpose(U),
+        np.concatenate([X.T @ u for X, u in zip(Xs, U.T, strict=True)]),
+    )

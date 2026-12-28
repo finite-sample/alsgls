@@ -112,7 +112,7 @@ def _check_array_compatibility(
 
 
 def max_identified_rank(K: int) -> int:
-    """Largest factor rank identified for ``K`` equations (Ledermann's bound).
+    """Largest rank allowed by Ledermann's parameter count for ``K`` equations.
 
     Args:
         K: Number of equations.
@@ -149,20 +149,16 @@ def _validate_rank_parameter(k: Any, N: int, K: int, *, name: str = "k") -> int:
             f"Try reducing {name} or increasing the number of samples/equations."
         )
 
-    # Ledermann's bound. The k-factor model spends K*k + K - k(k-1)/2 parameters
-    # on a covariance with K(K+1)/2 free entries; when the first exceeds the
-    # second the loadings are not identified, the likelihood has a ridge of
-    # maxima rather than one, and any inference built on Sigma_hat is inference
-    # on a quantity the data cannot pin down. R's factanal refuses with
-    # "degrees of freedom < 0"; so does this. Equivalent to (K - k)^2 >= K + k.
+    # Count parameters modulo factor rotations. This is necessary for
+    # identification and does not rule out further degeneracy in a given fit.
     df = ((K - k_int) ** 2 - K - k_int) / 2
     if df < 0:
         largest = max_identified_rank(K)
         if largest == 0:
             raise ValueError(
                 f"No factor rank is identified for K={K} equations: a one-factor "
-                "model needs at least three. With so few equations there is no "
-                "cross-equation covariance worth modeling; fit each by OLS."
+                "model needs at least three. You can fit each by OLS "
+                "or use an unrestricted system estimator."
             )
         raise ValueError(
             f"{name}={k_int} is not identified for K={K} equations: the factor model "
@@ -306,7 +302,7 @@ def _validate_convergence_params(
         if not isinstance(sweeps, int) or isinstance(sweeps, bool) or sweeps < 1:
             raise ValueError(
                 f"sweeps must be a positive integer, got {sweeps}. "
-                f"Try sweeps=8 for typical problems."
+                f"Try sweeps=100 to allow more iterations."
             )
         params["sweeps"] = sweeps
 

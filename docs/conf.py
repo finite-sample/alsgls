@@ -1,10 +1,6 @@
-"""Sphinx configuration — fleet standard via py-canon."""
+"""Sphinx configuration using the shared py-canon theme."""
 
 from py_canon.sphinx import configure
 
-# _snippets holds fragments spliced into pages via {include}; they are not
-# standalone documents, so keep them out of the toctree scan.
-configure(
-    globals(),
-    exclude_patterns=["_build", "Thumbs.db", ".DS_Store", "_snippets"],
-)
+configure(globals(), exclude_patterns=["_build", "Thumbs.db", ".DS_Store"])
+myst_enable_extensions = [*globals()["myst_enable_extensions"], "dollarmath"]

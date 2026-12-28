@@ -1,85 +1,63 @@
-# Real-World Applications
+# Fama-French 49 industry portfolios
 
-This page demonstrates `alsgls` on real datasets, showing how low-rank GLS handles many-equation systems efficiently.
+How much do industry returns move together after accounting for the market,
+size and value factors? Each equation regresses one industry's monthly excess
+return on a constant and the same three factors. The common predictors make
+this a useful check. With no coefficient penalty, ordinary least squares
+and joint GLS must agree up to rounding. The covariance describes what the
+regressions leave unexplained.
 
-## Fama-French 49 Industry Portfolios
-
-A classic finance application: modeling cross-sectional asset returns.
-
-### The Problem
-
-Monthly returns of 49 US industry portfolios from Kenneth French's Data Library. Each industry's excess return is regressed on Fama-French factors:
-
-```
-r_{j,t} - r_{f,t} = α_j + β_{j,1}(MKT_t - r_{f,t}) + β_{j,2}SMB_t + β_{j,3}HML_t + ε_{j,t}
-```
-
-With K=49 equations and correlated residuals (industries with similar exposures move together), traditional SUR becomes expensive.
-
-### Running the Example
+From a source checkout, run
 
 ```bash
+pip install -e '.[pandas]'
 python examples/real_data_fama_french.py
 ```
 
-### Key Results
+The script downloads the [49 industry portfolios](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/Data_Library/det_49_ind_port.html)
+and [three factors](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html)
+from Kenneth French’s Data Library. It reads the first monthly table in each
+archive, strips spaces from the source labels and treats −99.99 and −999 as
+missing. It keeps common complete months starting in January 1990.
+It subtracts the risk-free rate from each value-weighted industry return
+and converts percentages to fractions before fitting.
 
-```
-Problem size: N=434 observations, K=49 equations, p=4 features
-Selected rank: k=4
-Final NLL per row: -89.46
+## October 2026 data
 
-BIC by rank:
-  k=1: BIC=-37630, NLL=-87.40
-  k=2: BIC=-38007, NLL=-88.62
-  k=4: BIC=-38072, NLL=-89.46  <- optimal
-```
+The two archives contained 442 usable months through October 2026. Here
+are the first five industries in the source order, in percent before
+subtracting the risk-free rate.
 
-The BIC criterion selects k=4 latent factors, capturing the dominant sources of cross-industry correlation beyond the Fama-French factors.
+| Month | Agric | Food | Soda | Beer | Smoke |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| January 1990 | −11.46 | −10.23 | −10.62 | −9.02 | −8.65 |
+| February 1990 | 9.14 | −0.93 | −0.92 | 0.48 | −2.56 |
 
-### Memory Efficiency
+All nine ranks converged. The largest absolute coefficient difference
+from ordinary least squares was below $3\times 10^{-15}$. BIC favored
+four factors, with five factors only about 2.2 points behind.
 
-Traditional SUR would require a 49×49 = 2,401 element covariance matrix.
-ALS-GLS with k=4 uses only 49×4 + 49 = 245 parameters for the covariance structure—a 10× reduction.
+| Rank | BIC | Negative log likelihood per row |
+| ---: | ---: | ---: |
+| 1 | −75,837.99 | −87.81542 |
+| 2 | −76,597.57 | −89.00543 |
+| 3 | −77,038.31 | −89.82786 |
+| 4 | −77,207.81 | −90.33657 |
+| 5 | −77,205.63 | −90.64418 |
+| 6 | −77,182.87 | −90.92163 |
+| 7 | −77,093.09 | −91.11636 |
+| 8 | −77,022.74 | −91.32618 |
+| 9 | −76,925.06 | −91.49820 |
 
-### Interpretation
+The strongest fitted residual correlations were Food and Beer (0.455),
+Beer and Hshld (0.446), and Steel and Mach (0.445). These correlations
+stay the same when the estimated factors rotate. Individual factor
+loadings can change sign or order under an equivalent representation.
+The example describes co-movement. It does not test forecasting performance
+or account for serial dependence in monthly returns.
 
-The estimated factor loadings F reveal which industries co-move:
+The data library updates the archives. The script prints SHA-256 digests
+so a rerun can be matched to these inputs.
 
-- **Factor 1**: Captures broad market sensitivity beyond beta
-- **Factor 2-4**: Sector-specific risk exposures (tech vs. utilities, cyclicals vs. defensives)
-
-### Code Walkthrough
-
-```python
-from alsgls import ALSGLS
-import numpy as np
-
-# Y: excess returns (N × K matrix)
-# Xs: list of K design matrices [1, Mkt-RF, SMB, HML] for each equation
-
-est = ALSGLS(rank="bic", max_sweeps=15)
-est.fit(Xs, Y)
-
-# Selected rank
-print(f"Rank: {est.rank_}")
-
-# Factor loadings reveal industry clustering
-F = est.F_  # K × k matrix
-```
-
-## When to Use ALS-GLS
-
-ALS-GLS is most beneficial when:
-
-1. **Many equations (K > 20)**: The memory savings become substantial
-2. **Correlated residuals**: There's meaningful cross-equation structure to capture
-3. **Iterative estimation**: You're alternating between β and Σ estimation
-4. **Factor structure expected**: The true covariance is approximately low-rank
-
-### Example Applications
-
-- **Finance**: Portfolio returns, factor models, cross-sectional pricing
-- **Macroeconomics**: Multi-country VAR, regional panel data
-- **Marketing**: Multi-product demand systems
-- **Environmental**: Spatial correlation in air quality monitoring
+- Industry portfolios — `13935b0f6e099f8c37561e111a9c4c4e8658b9be53e52db540f96ff3c8c1522e`
+- Factors — `f1a8f8fbe751f733e5d4382744cbf0732160a288f10af8aba400867d8fa029ba`
