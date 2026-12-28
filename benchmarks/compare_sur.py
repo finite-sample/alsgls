@@ -102,7 +102,7 @@ class BenchmarkResult:
     beta_rmse: float | None
     test_nll: float | None
     peak_allocated_bytes: int | None
-    wall_time: float
+    wall_time: float | None
     status: str
 
 
@@ -124,12 +124,43 @@ def run_benchmark(
             ("statsmodels OLS", _fit_ols, OLS),
             ("linearmodels SUR", _fit_sur, SUR),
         ):
-            (beta, sigma, converged), elapsed, peak = _measure(
-                fit, (arg, x, y), memory_backend
-            )
+            # An unrestricted covariance from N residual rows has rank at most
+            # N. A singular Gaussian has no comparable full-dimensional density.
+            if fit is _fit_sur and K > N:
+                results.append(
+                    BenchmarkResult(
+                        K,
+                        N,
+                        p,
+                        k,
+                        name,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "unavailable: unrestricted covariance is singular (K > N)",
+                    )
+                )
+                continue
+            try:
+                (beta, sigma, converged), elapsed, peak = _measure(
+                    fit, (arg, x, y), memory_backend
+                )
+            except np.linalg.LinAlgError as exc:
+                results.append(
+                    BenchmarkResult(
+                        K, N, p, k, name, None, None, None, None, f"fit failed: {exc}"
+                    )
+                )
+                continue
             diff = _stack_beta(beta) - _stack_beta(truth)
             residuals = test_y - XB_from_Blist(test_x, beta)
-            nll = -np.mean(multivariate_normal.logpdf(residuals, cov=sigma))
+            status = "ok" if converged else "not converged"
+            try:
+                nll = -float(np.mean(multivariate_normal.logpdf(residuals, cov=sigma)))
+            except np.linalg.LinAlgError:
+                nll = None
+                status += ", test likelihood unavailable: singular covariance"
             results.append(
                 BenchmarkResult(
                     K,
@@ -138,10 +169,10 @@ def run_benchmark(
                     k,
                     name,
                     float(np.sqrt(np.mean(diff**2))),
-                    float(nll),
+                    nll,
                     peak,
                     elapsed,
-                    "ok" if converged else "not converged",
+                    status,
                 )
             )
     return results
@@ -172,11 +203,12 @@ def main(argv: Iterable[str] | None = None) -> None:
     results = run_benchmark(grid, seed=args.seed, memory_backend=args.memory_backend)
 
     for row in results:
+        elapsed = "---" if row.wall_time is None else f"{row.wall_time:.2f}s"
         print(
             f"K={row.K:3d} N={row.N:4d} p={row.p:2d} k={row.k:2d} | {row.method:12s} "
             f"beta_RMSE={row.beta_rmse!r} test_NLL={row.test_nll!r} "
             f"peak_allocated_bytes={row.peak_allocated_bytes!r} "
-            f"time={row.wall_time:.2f}s status={row.status}"
+            f"time={elapsed} status={row.status}"
         )
 
     if args.json:

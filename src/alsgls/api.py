@@ -144,8 +144,9 @@ class ALSGLS:
             cv_folds: Number of folds for "cv" rank selection.
             cv_random_state: Random state for CV fold splits.
             lam_B: Ridge penalty on the coefficients, relative to the mean
-                initial residual variance so the fit does not depend on the
-                units of Y.
+                initial residual variance. This accounts for rescaling all
+                outcomes together. Changing units for one outcome can affect
+                the other equations.
             max_sweeps: Maximum number of alternating sweeps.
             rel_tol: Relative decrease in the normalized penalized loss below
                 which the sweeps stop early.

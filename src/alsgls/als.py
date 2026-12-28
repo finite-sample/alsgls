@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -200,7 +201,8 @@ def als_gls(
             ``X' Sigma^-1 X`` scales as ``1/s^2`` under ``Y -> sY`` while a fixed
             ``lam_B`` does not, so at ``lam_B = 1e-3`` scaling ``Y`` by ``1e4``
             moved every coefficient by 100%. Dividing by the variance scale makes
-            the penalty transform correctly and the whole fit equivariant.
+            the penalty transform correctly under common rescaling. Changing units
+            for just one outcome can change the regularization for all equations.
         sweeps: Maximum number of alternating passes over ``beta`` and ``Sigma``.
         d_floor: Floor on each diagonal variance, as a fraction of the mean
             initial residual variance rather than an absolute variance, for the
@@ -225,6 +227,9 @@ def als_gls(
         ``cg`` describes the final coefficient solve. ``sigma_steps`` records
         the optimizer status at each covariance step. ``converged`` requires
         the outer stopping criterion and successful final solves.
+        ``floor_dominated`` lists zero-based columns with more observations
+        than predictors whose OLS residual mean square is below the shared
+        variance floor ``d_floor_eff``.
 
     Raises:
         ValueError: If an argument is outside its domain, if ``Xs`` or ``Y``
@@ -412,6 +417,24 @@ def als_gls(
                 reached_tolerance = True
                 break
 
+    # Even total fitted noise (factor plus diagonal) must exceed this floor.
+    # Comparing with the full OLS residual second moment avoids flagging an
+    # ordinary small uniqueness in an otherwise well-explained factor model.
+    # With no residual degrees of freedom OLS can interpolate by construction.
+    floor_dominated = np.flatnonzero(
+        (np.asarray(p_list) < N) & (np.mean(ols_R**2, axis=0) < d_floor_eff)
+    )
+    if floor_dominated.size:
+        warnings.warn(
+            f"The shared variance floor ({d_floor_eff:.6g}) exceeds the OLS "
+            "residual mean square for outcome columns "
+            f"{floor_dominated.tolist()} (zero-based). Standard errors may be "
+            "inflated even after convergence. Check outcome units and refit "
+            "on comparable scales.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     info = {
         "p_list": p_list,
         "cg": cg_info,
@@ -422,6 +445,8 @@ def als_gls(
         "sigma_iters": [s["iterations"] for s in sigma_steps],
         "sigma_steps": sigma_steps,
         "var_ref": var_ref,
+        "d_floor_eff": d_floor_eff,
+        "floor_dominated": floor_dominated.tolist(),
         "lam_B_eff": lam_B_eff,
     }
     return B, F, D, (F.nbytes + D.nbytes) / 1e6, info

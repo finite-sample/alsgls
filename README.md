@@ -59,27 +59,30 @@ print(results.summary())
 We simulated four equations with an intercept and two slopes each.
 All errors have variance one and every pair has the correlation shown.
 Each row of the table uses 400 independent datasets with fresh predictors.
-The methods see the same data in each trial. Both GLS methods use rank one
-and no ridge penalty. The oracle knows the true covariance.
+The methods see the same data in each trial. All methods
+use no ridge penalty.
 
-The two error columns give mean squared slope error divided by OLS error.
-A ratio of 0.30 means 70% less squared error. Coverage counts how often the
-default nominal 95% interval included the first slope in the first equation.
-All fits count, including those that missed a stopping criterion.
+The error columns divide mean squared slope error by OLS error. The oracle
+knows the covariance. One-step feasible GLS (SUR) estimates all pairwise
+covariances from the OLS residuals. Factor GLS estimates one shared factor.
+Each coverage count is out of 400 nominal 95% intervals for the first slope
+in the first equation. All fits count, even those that missed a stopping
+criterion.
 
-| Rows | Predictors | Correlation | Oracle / OLS | Fitted GLS / OLS | Covered / 400 | Unconverged |
-| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| 20 | Same | 0.8 | 1.000 | 1.000 | 374 | 5 |
-| 20 | Different | 0.1 | 0.975 | 1.148 | 358 | 0 |
-| 20 | Different | 0.8 | 0.263 | 0.303 | 358 | 0 |
-| 100 | Same | 0.8 | 1.000 | 1.000 | 383 | 0 |
-| 100 | Different | 0.1 | 0.976 | 0.998 | 379 | 1 |
-| 100 | Different | 0.8 | 0.270 | 0.275 | 383 | 0 |
+| Rows | Predictors | Correlation | Oracle / OLS | SUR / OLS | Factor GLS / OLS | Covered (OLS / plug-in / KH) | Unconverged |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | Same | 0.8 | 1.000 | 1.000 | 1.000 | 381 / 374 / 374 | 5 |
+| 20 | Different | 0.1 | 0.975 | 1.075 | 1.148 | 375 / 351 / 358 | 0 |
+| 20 | Different | 0.8 | 0.263 | 0.344 | 0.303 | 381 / 355 / 358 | 0 |
+| 100 | Same | 0.8 | 1.000 | 1.000 | 1.000 | 386 / 383 / 383 | 0 |
+| 100 | Different | 0.1 | 0.976 | 1.003 | 0.998 | 385 / 379 / 379 | 1 |
+| 100 | Different | 0.8 | 0.270 | 0.278 | 0.275 | 386 / 383 / 383 | 0 |
 
-At 20 rows with different predictors, strong correlation cut error by about
-70%. Weak correlation increased it by about 15%. The default interval covered
-the truth in 89.5% of trials in both cases. More precise estimates can still
-come with intervals that are too narrow.
+With 20 rows, different predictors and strong correlation, SUR cut error
+by about 66% relative to OLS. Factor GLS cut it by 70% in this design,
+where the true covariance has one shared factor. With weak correlation,
+factor GLS increased error by about 15%. In both cases, its default
+Kackar–Harville (KH) interval covered the truth in 89.5% of trials.
 
 Run `python benchmarks/compare_ols.py --redraw` from an installed source
 checkout to reproduce the table and save one row per trial in `redraw.csv`.
@@ -107,6 +110,23 @@ for method in ("bic", "cv"):
 - Inspect `info_["converged"]`, `info_["cg"]` and `info_["sigma_steps"]`.
   `objective_trace` includes the penalty. `nll_trace` omits it.
   The default limit is 100 sweeps. A returned fit can miss its tolerance.
+
+### Outcomes in different units
+
+The variance floor and ridge penalty use a shared scale. Changing the units
+of one outcome can affect every equation. Run `python examples/mixed_units.py`
+to see how multiplying only the fourth outcome by 100,000 raises the other
+three slope standard errors from 0.142 to 0.711, even with no ridge penalty
+and a converged fit.
+
+The solver warns when the shared floor exceeds an equation's OLS residual
+mean square and there are more observations than predictors. Check the
+zero-based columns in `info_["floor_dominated"]` and the bound in
+`info_["d_floor_eff"]`. The example divides by prespecified conversion
+factors before fitting and converts coefficients and their full covariance
+back afterward. This restores 0.142 here. Choose meaningful modeling units
+before fitting, since the penalty applies in those units. This safeguard
+cannot guarantee unbiased estimates or 95% coverage.
 
 ## Inference
 

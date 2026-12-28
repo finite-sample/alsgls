@@ -145,7 +145,20 @@ where $L$ is the Cholesky factor of $C = I_k + F^T D^{-1} F$.
 Write $v$ for the average across equations of the initial OLS residual
 variances. The solver fixes $\lambda=\text{lam_B}/v$ and a lower bound
 $d_{\min}=v\,\text{d_floor}$ before alternating. It uses $v=1$ if the
-empirical scale vanishes. The objective per row is
+empirical scale vanishes. With positive $v$, multiplying every response by
+$s$ multiplies the bound by $s^2$ and divides the penalty by $s^2$. A
+change in just one equation changes both quantities for the entire system.
+If the bound exceeds even the OLS residual mean square in another equation,
+the model cannot represent that equation's OLS residual variance. The
+solver warns for such equations when $N>p_j$.
+
+To fit in prespecified modeling units, divide response $j$ by $s_j>0$.
+Let $Q$ be diagonal with $s_j$ repeated once per coefficient of equation
+$j$. Report $Q\hat\beta$ and $Q\widehat{\mathrm{Cov}}(\hat\beta)Q^T$
+in the original units. This transforms the fit computed in modeling units,
+including the choice of ridge penalty and floor made on that scale.
+
+The objective per row is
 
 $$
 J = \ell + \frac{\lambda}{2N}\beta^T\beta.

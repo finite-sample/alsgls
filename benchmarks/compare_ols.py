@@ -46,6 +46,10 @@ def sample(n, common, rho, redraw):
         )
         ols = np.array([a @ y[:, j] for j, a in enumerate(pinv)])
         oracle = (direct @ y.T.ravel()).reshape(K, p)
+        # One-step feasible GLS uses every pairwise residual covariance.
+        resid = y - np.column_stack([a @ b for a, b in zip(x, ols, strict=True)])
+        ztw = z.T @ np.kron(np.linalg.inv(resid.T @ resid / n), np.eye(n))
+        sur = np.linalg.solve(ztw @ z, ztw @ y.T.ravel()).reshape(K, p)
         os = (
             np.linalg.norm(y[:, 0] - x[0] @ ols[0])
             / np.sqrt(n - p)
@@ -63,6 +67,7 @@ def sample(n, common, rho, redraw):
                 np.max(abs(est - ols)),
                 len(fit.info_["nll_trace"]) - 1,
                 fit.info_["converged"],
+                np.mean((sur[:, 1:] - truth[1:]) ** 2),
             ]
         )
     return np.array(out)
@@ -90,6 +95,7 @@ def main():
                 "max_diff",
                 "sweeps",
                 "converged",
+                "sur",
             ]
         )
         for n in (20, 100):
@@ -104,8 +110,8 @@ def main():
                     n,
                     label,
                     rho,
-                    "MSE ratios known,fit",
-                    np.round(a[:, 1:3].mean(0) / a[:, 0].mean(), 4),
+                    "MSE ratios known,fit,sur",
+                    np.round(a[:, [1, 2, 9]].mean(0) / a[:, 0].mean(), 4),
                     "diff",
                     delta.mean(),
                     "MCSE",
