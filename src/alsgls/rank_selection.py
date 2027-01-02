@@ -183,7 +183,7 @@ def select_rank_cv(
                 R_val = Y_val - XB_from_Blist(Xs_val, B)
                 val_nll = nll_per_row(R_val, F, D)
                 fold_nlls.append(val_nll)
-            except (np.linalg.LinAlgError, ValueError, RuntimeError):
+            except np.linalg.LinAlgError, ValueError, RuntimeError:
                 fold_nlls.append(np.inf)
 
         cv_nll = float(np.mean(fold_nlls))

@@ -7,7 +7,7 @@ name = "alsgls"
 version = "2.2.0"
 description = "Feasible GLS for large covariance matrices, using a low-rank factor model fit by alternating least squares"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 authors = [{ name = "Gaurav Sood" }]
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,6 +15,8 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Intended Audience :: Science/Research",
   "Topic :: Scientific/Engineering :: Mathematics",
 ]
@@ -39,7 +41,7 @@ Issues = "https://github.com/finite-sample/alsgls/issues"
 Changelog = "https://github.com/finite-sample/alsgls/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-pandas = ["pandas>=2.2.3"]
+pandas = ["pandas>=2.3.3"]
 
 [tool.uv.build-backend]
 module-name = "alsgls"
@@ -72,7 +74,7 @@ docs = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py313"
+target-version = "py314"
 # als_sim holds exploratory notebooks and their support code, not the package.
 exclude = ["als_sim"]
 
