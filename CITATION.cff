@@ -5,8 +5,8 @@ authors:
   - family-names: "Sood"
     given-names: "Gaurav"
 title: "alsgls: Lightweight low-rank-plus-diagonal GLS/SUR estimation"
-version: 2.2.0
-date-released: 2026-09-03
+version: 2.3.0
+date-released: 2027-01-02
 url: "https://github.com/finite-sample/alsgls"
 repository-code: "https://github.com/finite-sample/alsgls"
 license: MIT
