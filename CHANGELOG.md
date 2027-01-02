@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 2.3.0 - 2027-01-02
+
+- Require Python 3.14 or later. On earlier Python versions, use 2.2.0 if compatible.
+- Minimum runtime dependencies are numpy 2.4.6, scipy 1.17.1.
+
 ### Fixed
 
 - Fixed ranks must be Python or NumPy integers across the estimator, system

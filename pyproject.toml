@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "alsgls"
-version = "2.2.0"
+version = "2.3.0"
 description = "Feasible GLS for large covariance matrices, using a low-rank factor model fit by alternating least squares"
 readme = "README.md"
 requires-python = ">=3.14"
